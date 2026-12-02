@@ -7,8 +7,8 @@
     <title>知命 · 管理台</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
-    <link rel="stylesheet" href="/static/theme-admin.css" />
-    <script src="/static/admin.js" defer></script>
+    <link rel="stylesheet" href="/static/theme-admin.css?v=20261202r2" />
+    <script src="/static/admin.js?v=20261202r2" defer></script>
   </head>
   <body data-page="admin">
     <header class="zm-header">
@@ -23,6 +23,7 @@
           <a href="#usage">用量</a>
           <a href="#controls">费用控制</a>
           <a href="#accounts">账号</a>
+          <a href="#quota-requests">额度申请</a>
           <a href="#afdian">爱发电</a>
           <a href="#system">系统</a>
         </nav>
@@ -161,6 +162,32 @@
         <div class="btn-row">
           <button class="btn btn-ghost" id="accounts-prev" type="button">上一页</button>
           <button class="btn btn-ghost" id="accounts-next" type="button">下一页</button>
+        </div>
+      </section>
+
+      <section id="quota-requests" class="adm-section" aria-labelledby="quota-requests-title">
+        <div class="adm-section-head">
+          <h2 id="quota-requests-title">免费额度申请</h2>
+          <p class="adm-hint" id="quota-request-meta" role="status">正在加载…</p>
+        </div>
+        <div class="adm-inline">
+          <label class="field">
+            <span>状态筛选</span>
+            <select id="quota-request-filter">
+              <option value="pending">待审核</option>
+              <option value="needs_details">需补充</option>
+              <option value="approved">已到账</option>
+              <option value="closed">未通过</option>
+              <option value="">全部</option>
+            </select>
+          </label>
+          <button class="btn btn-ghost" id="quota-request-toggle" type="button" disabled>暂停申请</button>
+        </div>
+        <p class="adm-hint" id="quota-request-result" role="status"></p>
+        <div id="quota-request-list" class="adm-quota-list"></div>
+        <div class="btn-row">
+          <button class="btn btn-ghost" id="quota-request-prev" type="button" disabled>上一页</button>
+          <button class="btn btn-ghost" id="quota-request-next" type="button" disabled>下一页</button>
         </div>
       </section>
 

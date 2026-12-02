@@ -324,7 +324,11 @@ function renderComposerQuotaBar() {
     "btn btn-primary",
   );
   recharge.addEventListener("click", () => openBilling());
-  actions.append(recharge);
+  const apply = node("a", "btn btn-ghost", "申请免费额度");
+  apply.href = "/quota-request";
+  apply.target = "_blank";
+  apply.rel = "noopener";
+  actions.append(recharge, apply);
   bar.replaceChildren(node("span", "composer-quota-text", text), actions);
   bar.hidden = false;
 }
@@ -571,7 +575,11 @@ function openAccount(options = {}) {
     "btn btn-primary",
   );
   rechargeBtn.addEventListener("click", () => openBilling());
-  billingCtaRow.append(rechargeBtn);
+  const contact = node("a", "btn btn-ghost", "联系站长 · 申请免费额度");
+  contact.href = "/quota-request";
+  contact.target = "_blank";
+  contact.rel = "noopener";
+  billingCtaRow.append(rechargeBtn, contact);
   billingSection.append(billingCtaRow);
   const ordersSection = buildBillingOrders(account);
   if (ordersSection) billingSection.append(ordersSection);
@@ -846,16 +854,22 @@ function quotaExhaustedActions() {
       className: "btn btn-primary",
       onClick: () => openBilling(),
     },
+    {
+      label: "申请免费额度",
+      className: "btn btn-ghost",
+      onClick: () => window.open("/quota-request", "_blank", "noopener"),
+    },
   ];
 }
 
 function notifyQuotaExhausted() {
   const noticeActions = [
     [state?.account?.billing?.enabled ? "立即充值额度" : "查看额度方案", () => openBilling()],
+    ["申请免费额度", () => window.open("/quota-request", "_blank", "noopener")],
     ["切换离线演示", () => startNew("demo")],
   ];
   showNotice(
-    "当前可用额度已用完，无法继续调用真实模型。充值月度额度后数秒即可恢复，也可先切换离线演示。",
+    "当前可用额度已用完，无法继续调用真实模型。你可以充值月度额度、申请免费额度或切换离线演示。",
     noticeActions,
   );
 }

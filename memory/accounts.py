@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from memory.costs import CostControl
 
 # Bump when the privacy notice (web_static/privacy.html) changes in substance.
-PRIVACY_VERSION = "2026-11-27"
+PRIVACY_VERSION = "2026-12-02"
 FREE_TOKENS = 250_000
 REGISTRATION_WINDOW = 7 * 24 * 3600
 SHANGHAI = ZoneInfo("Asia/Shanghai")

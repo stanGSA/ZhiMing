@@ -4,7 +4,7 @@
 const $ = (selector) => document.querySelector(selector);
 const tabs = Array.from(document.querySelectorAll(".gate-tab"));
 const params = new URLSearchParams(location.search);
-const NEXT = /^\/(ask|bazi|astro|tarot|name|dream|daily|admin|billing|pricing)$/.test(
+const NEXT = /^\/(ask|bazi|astro|tarot|name|dream|daily|admin|billing|pricing|quota-request)$/.test(
   params.get("next") || "",
 )
   ? params.get("next")
@@ -429,3 +429,8 @@ if (params.get("mode") === "register" || params.get("tab") === "register") selec
 else if (params.get("tab") === "guest") select($("#tab-guest"));
 else select($("#tab-account"));
 load();
+call("/api/quota-offer").then((offer) => {
+  if (!offer.enabled) return;
+  $("#gate-quota-tokens").textContent = offer.tokens.toLocaleString("zh-CN");
+  $("#gate-quota-offer").hidden = false;
+}).catch(() => {});

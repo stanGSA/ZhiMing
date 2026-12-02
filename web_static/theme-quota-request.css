@@ -1,0 +1,94 @@
+.quota-page {
+  width: min(100% - 2rem, 39rem);
+  margin: clamp(2rem, 7vw, 4rem) auto 4rem;
+  display: grid;
+  gap: 1rem;
+}
+
+.quota-intro {
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--line, #ddd5c6);
+}
+
+.quota-intro h1,
+.quota-panel h2 {
+  margin: 0 0 0.65rem;
+}
+
+.quota-intro p,
+.quota-panel p {
+  margin: 0;
+}
+
+.quota-balance {
+  padding-top: 0.45rem;
+  font-weight: 650;
+}
+
+.quota-panel {
+  display: grid;
+  gap: 1rem;
+  padding: clamp(1rem, 4vw, 1.65rem);
+  border: 1px solid var(--line, #ddd5c6);
+  border-radius: 0.75rem;
+  background: var(--paper, #fffdf8);
+}
+
+.quota-panel h2 {
+  margin-bottom: 0;
+  font-size: 1.35rem;
+}
+
+.quota-panel .field {
+  margin: 0;
+}
+
+.quota-panel textarea {
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+  padding: 0.7rem;
+  font: inherit;
+  color: inherit;
+  background: #fff;
+  border: 1px solid var(--line, #ddd5c6);
+  border-radius: 0.4rem;
+}
+
+.quota-panel textarea:focus-visible {
+  outline: 2px solid #86633f;
+  outline-offset: 2px;
+}
+
+.quota-panel .quota-help,
+.quota-panel .quota-meta {
+  font-size: 0.9rem;
+  color: var(--muted, #655d50);
+}
+
+#quota-github-fields {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.quota-notice {
+  margin: 0;
+  padding: 0.8rem 1rem;
+  border-left: 3px solid #9b783d;
+  background: #fbf4e5;
+}
+
+.quota-error {
+  border-color: #9d342b;
+  background: #faeeeb;
+  color: #792c25;
+}
+
+.quota-state {
+  font-weight: 650;
+}
+
+.quota-reply {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

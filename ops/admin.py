@@ -22,6 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -31,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Stric
 from harness.metering import ConcurrencyGate
 from memory.accounts import AccountStore, username_key
 from memory.costs import SettingsError
+from memory.quota_requests import QuotaRequests
 
 STATIC = Path(__file__).resolve().parent.parent / "web_static"
 ACCOUNT_ID = re.compile(r"acct-[0-9a-f]{32}")
@@ -60,6 +62,19 @@ class Distribution(BaseModel):
     request_id: UUID
 
 
+class QuotaRequestReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    revision: int = Field(ge=1, strict=True)
+    status: Literal["approved", "needs_details", "closed"]
+    reply: str = Field(default="", max_length=600)
+    verified_github: bool = Field(default=False, strict=True)
+
+
+class QuotaRequestSetting(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
 class ProbeInterval(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     minutes: int = Field(ge=0, le=10080)
@@ -73,6 +88,7 @@ class BindAfdianOrder(BaseModel):
 @dataclass
 class AdminContext:
     accounts: Callable[[], AccountStore]
+    quota_requests: Callable[[], QuotaRequests]
     # The signed-in root session for a request, or None; never creates one.
     current: Callable[[Request], object | None]
     # Drop the in-memory logins whose token hashes were ended.
@@ -353,6 +369,29 @@ def install(app: FastAPI, ctx: AdminContext) -> None:
         known(user_id)
         ctx.accounts().set_suspended(user_id, None, admin)
         return {"ok": True}
+
+    @app.get("/api/admin/quota-requests")
+    async def quota_requests(
+        request: Request,
+        status: Literal["", "pending", "needs_details", "approved", "closed"] = "",
+        offset: int = Query(0, ge=0),
+    ):
+        admin_of(request)
+        return ctx.quota_requests().queue(status, offset)
+
+    @app.put("/api/admin/quota-requests/setting")
+    async def set_quota_requests(body: QuotaRequestSetting, request: Request):
+        admin = admin_of(request)
+        store = ctx.quota_requests()
+        store.set_enabled(body.enabled, admin)
+        return store.offer()
+
+    @app.post("/api/admin/quota-requests/{user_id}/review")
+    async def review_quota_request(user_id: str, body: QuotaRequestReview, request: Request):
+        admin = admin_of(request)
+        return ctx.quota_requests().review(
+            user_id, body.revision, body.status, body.reply, admin, body.verified_github
+        )
 
     @app.post("/api/admin/accounts/{user_id}/grant")
     async def grant(user_id: str, body: Grant, request: Request):

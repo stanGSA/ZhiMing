@@ -74,6 +74,7 @@ from memory.billing import (
     BillingError,
     BillingStore,
 )
+from memory.quota_requests import REWARD_TOKENS, QuotaRequests
 from memory.store import Store
 from ops.admin import AdminContext, parse_admin_ids
 from ops.admin import install as install_admin
@@ -343,6 +344,38 @@ class PasswordChange(BaseModel):
 class PasswordConfirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=1, max_length=256)
+
+
+class QuotaRequestInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    source: Literal["github", "feedback"]
+    github_login: str = Field(default="", max_length=39)
+    fork_url: str = Field(default="", max_length=170)
+    message: str = Field(default="", max_length=800)
+    revision: int | None = Field(default=None, ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if self.source == "github":
+            if not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", self.github_login):
+                raise ValueError("请填写有效的 GitHub 用户名。")
+            if self.fork_url:
+                link = re.fullmatch(
+                    r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]{1,100})/?",
+                    self.fork_url,
+                    flags=re.IGNORECASE | re.ASCII,
+                )
+                if (
+                    link is None
+                    or link[1].lower() != self.github_login.lower()
+                    or link[2] in (".", "..")
+                    or (link[1].lower(), link[2].lower()) == ("stangsa", "zhiming")
+                ):
+                    raise ValueError("请填写你自己的 GitHub Fork 仓库链接。")
+                self.fork_url = f"https://github.com/{link[1]}/{link[2]}"
+        elif self.github_login or self.fork_url or len(self.message) < 12:
+            raise ValueError("请用至少 12 个字描述一次具体的使用体验。")
+        return self
 
 
 class AfdianCheckoutInput(BaseModel):
@@ -730,6 +763,7 @@ def create_web_app(
     extended: dict[str, float] = {}
     account_db: list[AccountStore] = []
     billing_db: list[BillingStore] = []
+    quota_request_db: list[QuotaRequests] = []
     checkpoints: dict[str, object] = {"task": None, "again": False}
     started = time.time()
     resolved_afdian = afdian_config if afdian_config is not None else AfdianConfig.from_env()
@@ -747,6 +781,11 @@ def create_web_app(
         if not billing_db:
             billing_db.append(BillingStore(accounts(), resolved_afdian))
         return billing_db[0]
+
+    def quota_requests() -> QuotaRequests:
+        if not quota_request_db:
+            quota_request_db.append(QuotaRequests(accounts()))
+        return quota_request_db[0]
 
     # Site-wide bound on simultaneous model requests; the admin page can change it live.
     gate = ConcurrencyGate(
@@ -1081,8 +1120,18 @@ def create_web_app(
         status = (
             429
             if exc.code == "registration_limited"
+            else 404
+            if exc.code == "quota_request_missing"
             else 409
-            if exc.code in ("email_taken", "username_taken")
+            if exc.code
+            in (
+                "email_taken",
+                "username_taken",
+                "quota_request_changed",
+                "quota_offer_paused",
+                "quota_week_full",
+                "quota_github_claimed",
+            )
             else 422
         )
         return problem(status, exc.code, exc.message)
@@ -2169,6 +2218,7 @@ def create_web_app(
             "exported_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
             "scope": EXPORT_SCOPE,
             "account": {k: v for k, v in account.items() if k != "user_id"} if account else None,
+            "quota_request": quota_requests().get(owner.user_id) if account else None,
             **exported,
         }
         day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -2434,9 +2484,7 @@ def create_web_app(
         password_hash = await asyncio.to_thread(hash_password, body.password)
         # From here on nothing awaits until the records have moved.
         guest = idle_guest(request)
-        account = accounts().create(
-            email, password_hash, pair_hash=pair, registered_at=time.time()
-        )
+        account = accounts().create(email, password_hash, pair_hash=pair, registered_at=time.time())
         key = request.cookies.get(COOKIE, "")
         previous = sessions.get(key)
         try:
@@ -2533,6 +2581,41 @@ def create_web_app(
         response = JSONResponse({"ok": True})
         response.delete_cookie(COOKIE, secure=public_origin is not None, samesite="strict")
         return response
+
+    # ---------- Free-quota requests ----------
+
+    def quota_request_user(request: Request) -> str | None:
+        key = request.cookies.get(COOKIE, "")
+        return accounts().session_user(key, time.time()) if key and len(key) <= 128 else None
+
+    @app.get("/api/quota-offer")
+    async def quota_offer():
+        return {"enabled": quota_requests().enabled(), "tokens": REWARD_TOKENS}
+
+    @app.get("/api/quota-request")
+    async def quota_request(request: Request):
+        user_id = quota_request_user(request)
+        if user_id is None:
+            return problem(403, "account_required", "请先登录账号。")
+        return {
+            "offer": quota_requests().offer(),
+            "request": quota_requests().get(user_id),
+            "quota": accounts().quota(user_id),
+        }
+
+    @app.post("/api/quota-request")
+    async def submit_quota_request(body: QuotaRequestInput, request: Request):
+        user_id = quota_request_user(request)
+        if user_id is None:
+            return problem(403, "account_required", "请先登录账号。")
+        return quota_requests().submit(
+            user_id,
+            body.source,
+            body.github_login,
+            body.message,
+            body.revision,
+            fork_url=body.fork_url,
+        )
 
     # ---------- Billing (Afdian) ----------
 
@@ -2857,6 +2940,12 @@ def create_web_app(
     async def privacy():
         return FileResponse(STATIC / "privacy.html")
 
+    @app.get("/quota-request", include_in_schema=False)
+    async def quota_request_page(request: Request):
+        if quota_request_user(request) is None:
+            return RedirectResponse("/login?next=/quota-request", status_code=303)
+        return FileResponse(STATIC / "quota-request.html", headers={"Cache-Control": "no-store"})
+
     @app.get("/billing", include_in_schema=False)
     async def billing_page():
         return FileResponse(STATIC / "billing.html")
@@ -2893,6 +2982,7 @@ def create_web_app(
         app,
         AdminContext(
             accounts=accounts,
+            quota_requests=quota_requests,
             current=current_account,
             drop_logins=drop_logins,
             gate=gate,

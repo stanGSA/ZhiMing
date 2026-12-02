@@ -405,3 +405,54 @@
     font-size: 14px;
   }
 }
+
+.adm-quota-list {
+  display: grid;
+  gap: 0.6rem;
+  margin-block: 0.7rem;
+}
+
+.adm-quota-card {
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--line, #ddd5c6);
+  border-radius: 0.45rem;
+  overflow-wrap: anywhere;
+}
+
+.adm-quota-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.65rem;
+}
+
+.adm-quota-card p {
+  margin: 0.35rem 0;
+}
+
+.adm-quota-message {
+  white-space: pre-wrap;
+}
+
+.adm-quota-fork-link {
+  margin-inline-start: 0.75rem;
+}
+
+.adm-quota-review {
+  margin-top: 0.65rem;
+}
+
+.adm-quota-review summary {
+  cursor: pointer;
+}
+
+.adm-quota-review .check {
+  margin-top: 0.55rem;
+}
+
+.adm-quota-review textarea {
+  width: min(100%, 36rem);
+  font: inherit;
+  padding: 0.45rem;
+  resize: vertical;
+}

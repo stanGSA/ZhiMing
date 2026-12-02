@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>知命 · 申请免费额度</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
+    <link rel="stylesheet" href="/static/theme-quota-request.css" />
+    <script src="/static/quota-request.js?v=20261202r2" defer></script>
+  </head>
+  <body>
+    <header class="zm-header">
+      <div class="wrap zm-bar">
+        <a class="zm-brand" href="/ask" aria-label="知命 · 返回问道">
+          <span class="zm-mark" aria-hidden="true">知<br />命</span>
+          <span class="zm-wordmark">知命</span>
+        </a>
+        <div class="zm-tools">
+          <a class="btn btn-text" href="/ask">返回问道</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="quota-page">
+      <div class="quota-intro">
+        <h1>申请免费额度</h1>
+        <p id="quota-terms">GitHub 点 Star、Fork 或提交具体的体验反馈，联系站长审核后即可获得体验额度。</p>
+        <p class="quota-balance" id="quota-balance" aria-live="polite"></p>
+      </div>
+
+      <p class="quota-notice" id="quota-notice" role="status" hidden></p>
+      <p class="quota-notice quota-error" id="quota-error" role="alert" hidden></p>
+
+      <section class="quota-panel" id="quota-current" aria-labelledby="quota-current-title" hidden>
+        <h2 id="quota-current-title">我的申请</h2>
+        <p class="quota-state" id="quota-state"></p>
+        <p class="quota-reply" id="quota-reply" hidden></p>
+        <p class="quota-meta" id="quota-updated"></p>
+      </section>
+
+      <form class="quota-panel" id="quota-form" aria-labelledby="quota-form-title" hidden>
+        <h2 id="quota-form-title">联系站长</h2>
+        <label class="field">
+          <span>申请方式</span>
+          <select id="quota-source" name="source">
+            <option value="github">GitHub 点 Star</option>
+            <option value="fork">GitHub Fork</option>
+            <option value="feedback">提交体验反馈</option>
+          </select>
+        </label>
+        <div id="quota-github-fields">
+          <p class="quota-help">前往 <a href="https://github.com/stanGSA/ZhiMing" target="_blank" rel="noopener noreferrer">知命 GitHub 仓库</a><span id="quota-github-help">点 Star 后，填写你的 GitHub 用户名。</span></p>
+          <label class="field">
+            <span>GitHub 用户名</span>
+            <input id="quota-github" name="github_login" autocomplete="off" maxlength="39" spellcheck="false" pattern="[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*" placeholder="例如 octocat" />
+          </label>
+          <label class="field" id="quota-fork-field" hidden>
+            <span>Fork 仓库链接</span>
+            <input id="quota-fork-url" name="fork_url" type="url" maxlength="170" placeholder="https://github.com/你的用户名/ZhiMing" />
+          </label>
+        </div>
+        <label class="field">
+          <span id="quota-message-label">给站长留言（选填）</span>
+          <textarea id="quota-message" name="message" rows="5" maxlength="800" aria-describedby="quota-message-help"></textarea>
+        </label>
+        <p class="quota-help" id="quota-message-help">请使用概括性描述，避免提交出生资料和完整对话。</p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="quota-submit" type="submit">提交申请</button>
+        </div>
+      </form>
+    </main>
+  </body>
+</html>

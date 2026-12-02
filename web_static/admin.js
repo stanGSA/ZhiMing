@@ -31,6 +31,9 @@ const ACTIONS = {
   suspend_account: "暂停账号",
   unsuspend_account: "恢复账号",
   grant_tokens: "调整账号额度",
+  approve_quota_request: "发放免费体验额度",
+  review_quota_request: "处理免费额度申请",
+  quota_requests_setting: "调整免费额度活动",
   set_unlimited_quota: "设置账号不限额",
   registration_allowance: "修改新账号默认额度",
   distribute_tokens: "统一发放账号额度",
@@ -823,6 +826,173 @@ $("#afdian-status")?.addEventListener("change", () => {
   loadAfdianOrders().catch((error) => showError(error.message));
 });
 
+// ---------- free quota requests ----------
+
+const quotaRequestLabels = {
+  pending: "待审核",
+  needs_details: "需补充",
+  approved: "已到账",
+  closed: "未通过",
+};
+let quotaRequestOffset = 0;
+let quotaOffer = null;
+
+function quotaRequestAction(card, item, status, reply, verified) {
+  return async (event) => {
+    const target = event.currentTarget;
+    const buttons = card.querySelectorAll("button");
+    const result = $("#quota-request-result");
+    const note = reply.value.trim();
+    if (status !== "approved" && !note) {
+      result.textContent = "请填写给申请人的处理意见。";
+      reply.focus();
+      return;
+    }
+    if (status === "approved" && verified && !verified.checked) {
+      result.textContent = "请先确认已人工核对 GitHub 申请。";
+      verified.focus();
+      return;
+    }
+    buttons.forEach((button) => { button.disabled = true; });
+    result.textContent = "";
+    try {
+      const review = await call("/api/admin/quota-requests/" + encodeURIComponent(item.user_id) + "/review", {
+        method: "POST",
+        body: JSON.stringify({
+          revision: item.revision,
+          status,
+          reply: note,
+          verified_github: verified?.checked ?? false,
+        }),
+      });
+      result.textContent = status === "approved"
+        ? "已向 " + item.email + " 发放 " + number(review.awarded_tokens) + " Token。"
+        : "已更新 " + item.email + " 的申请。";
+      await Promise.all([loadQuotaRequests(), loadAccounts(), load()]);
+    } catch (error) {
+      result.textContent = error.message;
+      buttons.forEach((button) => { button.disabled = false; });
+      target.focus();
+    }
+  };
+}
+
+function quotaRequestCard(item) {
+  const card = node("article", "adm-quota-card");
+  const heading = node("div", "adm-quota-heading");
+  heading.append(
+    node("strong", "", item.email),
+    badge(item.status === "approved" ? "ok" : "info", quotaRequestLabels[item.status]),
+  );
+  card.append(heading, node("p", "adm-hint", when(item.updated_at)));
+  if (item.source === "github") {
+    const action = item.fork_url ? "Fork" : "Star";
+    const profile = node("a", "", "GitHub " + action + " · @" + item.github_login);
+    profile.href = "https://github.com/" + encodeURIComponent(item.github_login);
+    profile.target = "_blank";
+    profile.rel = "noopener noreferrer";
+    card.append(profile);
+    if (item.fork_url) {
+      const fork = node("a", "adm-quota-fork-link", "查看 Fork 仓库");
+      fork.href = item.fork_url;
+      fork.target = "_blank";
+      fork.rel = "noopener noreferrer";
+      card.append(fork);
+    }
+  } else {
+    card.append(node("p", "adm-hint", "体验反馈"));
+  }
+  if (item.message) card.append(node("p", "adm-quota-message", item.message));
+  if (item.reply) card.append(node("p", "adm-quota-message", item.reply));
+  if (item.awarded_tokens) {
+    card.append(node("p", "adm-hint", "已发放 " + number(item.awarded_tokens) + " Token"));
+  }
+  if (item.status !== "pending") return card;
+
+  const review = node("details", "adm-quota-review");
+  review.append(node("summary", "", "处理申请"));
+  let verified = null;
+  if (item.source === "github") {
+    const check = node("label", "check");
+    verified = node("input");
+    verified.type = "checkbox";
+    const proof = item.fork_url ? "Fork 与原仓库的关系及申请人归属" : "Star 记录与申请人归属";
+    check.append(verified, node("span", "", "已核对 " + proof));
+    review.append(check);
+  }
+  const label = node("label", "field");
+  const reply = node("textarea");
+  reply.rows = 3;
+  reply.maxLength = 600;
+  label.append(node("span", "", "给申请人的处理意见"), reply);
+  review.append(label);
+  const actions = node("div", "btn-row");
+  for (const [status, text, style] of [
+    ["approved", "通过并发放", "btn-primary"],
+    ["needs_details", "请用户补充", "btn-ghost"],
+    ["closed", "关闭申请", "btn-ghost"],
+  ]) {
+    const button = node("button", "btn " + style, text);
+    button.type = "button";
+    button.addEventListener("click", quotaRequestAction(card, item, status, reply, verified));
+    actions.append(button);
+  }
+  review.append(actions);
+  card.append(review);
+  return card;
+}
+
+async function loadQuotaRequests() {
+  const filter = $("#quota-request-filter").value;
+  const result = await call("/api/admin/quota-requests?status=" + encodeURIComponent(filter) + "&offset=" + quotaRequestOffset);
+  quotaOffer = result.offer;
+  $("#quota-request-meta").textContent = "待审核 " + number(result.counts.pending)
+    + " · 本周剩余 " + number(quotaOffer.weekly_remaining) + " / " + number(quotaOffer.weekly_limit)
+    + " · 每次 " + number(quotaOffer.tokens) + " Token";
+  const toggle = $("#quota-request-toggle");
+  toggle.textContent = quotaOffer.enabled ? "暂停申请" : "开放申请";
+  toggle.disabled = false;
+  $("#quota-request-list").replaceChildren(...(result.items.length
+    ? result.items.map(quotaRequestCard)
+    : [node("p", "adm-hint", "这里还没有申请。")]));
+  $("#quota-request-prev").disabled = quotaRequestOffset === 0;
+  $("#quota-request-next").disabled = !result.more;
+}
+
+function refreshQuotaRequests() {
+  loadQuotaRequests().catch((error) => {
+    $("#quota-request-result").textContent = error.message;
+  });
+}
+
+$("#quota-request-filter").addEventListener("change", () => {
+  quotaRequestOffset = 0;
+  refreshQuotaRequests();
+});
+$("#quota-request-prev").addEventListener("click", () => {
+  quotaRequestOffset = Math.max(0, quotaRequestOffset - 50);
+  refreshQuotaRequests();
+});
+$("#quota-request-next").addEventListener("click", () => {
+  quotaRequestOffset += 50;
+  refreshQuotaRequests();
+});
+$("#quota-request-toggle").addEventListener("click", async (event) => {
+  const toggle = event.currentTarget;
+  toggle.disabled = true;
+  try {
+    await call("/api/admin/quota-requests/setting", {
+      method: "PUT",
+      body: JSON.stringify({ enabled: !quotaOffer.enabled }),
+    });
+    await loadQuotaRequests();
+  } catch (error) {
+    $("#quota-request-result").textContent = error.message;
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
 function schedule() {
   clearInterval(timer);
   if ($("#auto-refresh").checked) timer = setInterval(() => load(), 30000);
@@ -832,11 +1002,13 @@ $("#refresh").addEventListener("click", () => {
   load();
   loadAccounts().catch((error) => showError(error.message));
   loadAfdianOrders().catch((error) => showError(error.message));
+  refreshQuotaRequests();
 });
 $("#auto-refresh").addEventListener("change", schedule);
 
 load(true).then(() => {
   loadAccounts().catch((error) => showError(error.message));
   loadAfdianOrders().catch((error) => showError(error.message));
+  refreshQuotaRequests();
 });
 schedule();
