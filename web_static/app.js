@@ -380,10 +380,11 @@ const MEMORY_STATUS = {
   superseded: "已取代", corrected: "已更正", retracted: "已撤回", expired: "已过期",
 };
 
-function memoryDate(instant) {
+function memoryDate(instant, withTime = false) {
   const date = new Date(instant);
   return Number.isNaN(date.getTime()) ? "日期未知" : date.toLocaleDateString("zh-CN", {
     year: "numeric", month: "long", day: "numeric", timeZone: "Asia/Shanghai",
+    ...(withTime ? { hour: "2-digit", minute: "2-digit", hour12: false } : {}),
   });
 }
 
@@ -421,7 +422,7 @@ function memorySection(epoch) {
   feedback.setAttribute("role", "status");
   controls.append(
     status,
-    node("p", "", "只按你明确的要求保存偏好和近况。开启后，系统会检索相关记忆、历次解读和追问，所选模型可能收到这些记录及计算结果。"),
+    node("p", "", "开启后，新对话或空闲超时时，系统会从你亲手输入的陈述中自动保存偏好、近况、关注和解读反馈，并整理会话摘要。感情近况和默认牌阵仍需明确要求。真实模型可能收到原话、相关记录和计算结果。"),
     info, actions, command, feedback,
   );
 
@@ -473,6 +474,9 @@ function memorySection(epoch) {
     const recorded = memoryDate(fact.known_at);
     const confirmed = memoryDate(fact.confirmed_at);
     const dates = [`记录于${recorded}`];
+    if (fact.actor === "consolidator") dates.unshift("自动保存");
+    if (fact.key === "reading.feedback" && fact.scope?.startsWith("reading:"))
+      dates.push("解读 " + fact.scope.slice(8, 16));
     if (active && confirmed !== recorded) dates.push(`${confirmed}确认`);
     if (active && fact.expires_at) dates.push(`${memoryDate(fact.expires_at)}到期`);
     if (fact.status === "expired" && fact.expires_at) dates.push(`${memoryDate(fact.expires_at)}过期`);
@@ -518,7 +522,8 @@ function memorySection(epoch) {
     const previous = snapshot.facts.filter((f) => f.status !== "active");
     current.sort((a, b) => Number(b.pinned) - Number(a.pinned));
     const selected = history ? previous : current;
-    const tabs = [`当前 · ${current.length}`, `历史 · ${previous.length}`];
+    const summaries = snapshot.episodes.length;
+    const tabs = [`当前 · ${current.length}`, `历史 · ${previous.length}` + (summaries ? ` / 摘要 · ${summaries}` : "")];
     filters.replaceChildren(...tabs.map((title, i) => {
       const tab = button(title, "btn btn-text");
       tab.setAttribute("aria-pressed", String(history === Boolean(i)));
@@ -530,14 +535,19 @@ function memorySection(epoch) {
       return tab;
     }));
     items.replaceChildren(...selected.map(entry));
-    if (!selected.length) {
+    if (!selected.length && !(history && summaries)) {
       const message = history ? "暂无历史版本。更正、取代或撤回后，旧记录会显示在这里。"
         : "还没有当前记忆。开启后，可以写「请记住我喜欢简短回答」。";
       items.append(node("p", "memory-empty", message));
     }
-    if (history && snapshot.episodes.length) {
+    if (history && summaries) {
       items.append(node("h4", "", "会话摘要"));
-      for (const episode of snapshot.episodes) items.append(node("p", "", episode.digest));
+      for (const episode of snapshot.episodes) {
+        const details = node("details", "memory-episode");
+        details.append(node("summary", "", memoryDate(episode.ended_at, true)),
+          node("p", "memory-evidence", episode.digest));
+        items.append(details);
+      }
     }
   }
 

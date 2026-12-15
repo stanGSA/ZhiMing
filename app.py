@@ -39,6 +39,7 @@ from harness.session import Session
 from harness.trace import Tracer
 from knowledge.kb import KnowledgeBase
 from memory.claims import parse_claim
+from memory.consolidate import finish_session
 from memory.recall import DISABLED, History, trace_history
 from memory.render import MEMORY_NOTE, core_note
 from memory.store import Store
@@ -261,6 +262,7 @@ class Runtime:
         session.allow_history_recall = include_recent
         if not include_recent:
             session.raw_inputs.clear()
+            session.memory_records.clear()
         facts = (
             self.store.memory.active_facts(session.user_id)
             if include_recent and self.memory_tools
@@ -277,6 +279,15 @@ class Runtime:
         note, session.core_facts = core_note(session.profile, [], facts)
         session.messages.insert(2, {"role": "system", "content": note})
 
+    def finish_conversation(self, *, online: bool = False) -> bool:
+        """Normal end only. An unbound local CLI or a guest has no account grant."""
+        if not self.memory_tools:
+            return False
+        queued = finish_session(self.store.memory, self.session, online=online)
+        self.session.raw_inputs.clear()
+        self.session.memory_records.clear()
+        return queued
+
     def forget(self, compact: bool = True) -> None:
         # Traces first: if they cannot be removed, the records are still there to retry.
         directory = self.tracer.user_dir(self.session.user_id).resolve()
@@ -290,6 +301,7 @@ class Runtime:
         self.session.cache.clear()
         self.session.user_messages.clear()
         self.session.raw_inputs.clear()
+        self.session.memory_records.clear()
         self.session.core_facts = ()
         if self.session.user_id.startswith("acct-"):
             self.session.allow_history_recall = False
@@ -300,6 +312,7 @@ class Runtime:
     def close(self):
         self.session.history.clear(self.session)
         self.session.raw_inputs.clear()
+        self.session.memory_records.clear()
         self.kb.close()
         self.store.close()
 
@@ -338,6 +351,14 @@ def build_model(
             options.update(provider=provider, **settings)
         return adapter(model_name, config["llm"].get("timeout_s", 30), **options)
     raise ValueError("provider 必须是 demo、deepseek、openai 或 anthropic")
+
+
+def build_memory_writer(root: Path, config: dict):
+    """A separate client without the orchestrator's messages, tools or callbacks."""
+    load_dotenv(root / ".env")
+    models = config.get("models") or {}
+    name = models.get("memory_writer") or models.get("orchestrator") or config["llm"].get("model")
+    return build_model(config["llm"]["provider"], name, config, None, "memory_writer")
 
 
 def create_runtime(

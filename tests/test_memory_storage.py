@@ -250,7 +250,10 @@ def test_delete_reading_prunes_mixed_and_followup_only_episodes(stores):
     assert episode["reading_ids"] == ["b"] and episode["response_ids"] == [b]
     assert "question-b" in episode["digest"] and "follow-up-b" in episode["digest"]
     assert "private" not in str(episode)
+    (indexed,) = [r for r in rows(store, "memory_fts", user) if r["kind"] == "episode"]
+    assert "private" not in indexed["tokens"]
     assert {r["item_id"] for r in rows(store, "memory_fts", user)} == {
+        "mixed",
         "global",
         "feedback-b",
         "b",

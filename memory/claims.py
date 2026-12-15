@@ -1,4 +1,4 @@
-"""Parse one explicit memory request from an entire user-authored message."""
+"""Parse explicit requests and narrowly supported personal statements."""
 
 import re
 from dataclasses import dataclass
@@ -23,6 +23,35 @@ class Claim:
     end: int
     reason: str = ""
     setting_days_ago: int | None = None
+
+    @property
+    def target(self) -> tuple[str, str | None]:
+        """A single field or one independently editable item within a multi-value field."""
+        multi = KEYS.get(self.key, {}).get("cardinality") == "multi"
+        return self.key, self.value if multi else None
+
+
+# Only equivalent declarations of an ongoing search. Keep the user's wording
+# for evidence and model validation. Plans, interviews and employment are distinct.
+_JOB_SEARCH = (
+    "在找工作",
+    "正在找工作",
+    "找工作",
+    "找工作中",
+    "在找新工作",
+    "正在找新工作",
+    "找新工作",
+    "求职",
+    "在求职",
+    "正在求职",
+    "求职中",
+)
+
+
+def equivalent_values(key: str, value: str | None) -> tuple[str, ...]:
+    if key == "career.status" and value in _JOB_SEARCH:
+        return _JOB_SEARCH
+    return (value,) if value else ()
 
 
 # No search for a positive command inside a longer sentence. In particular the
@@ -289,3 +318,73 @@ def parse_claim(text: str) -> Claim | None:
         return Claim("reject", key, None, start, end, "unsupported")
     days = {"今天": 0, "昨天": 1}.get(setting[1]) if setting else None
     return Claim(op, key, value, start, end, setting_days_ago=days)
+
+
+def automatic_claims(text: str) -> list[Claim]:
+    """Reconstruct allowable proposals from raw text alone, without model labels.
+
+    A question may follow an independent statement. Never extract a positive
+    substring from a conditional, denial, quotation or unsupported narrative.
+    """
+    if not text or len(text) > 2000 or _blocked(text) or _COMMAND.match(text.strip()):
+        return []
+    if re.search(
+        r"记住|记下|忘掉|忘记|(?:别|不要|勿|不用|不许|无需|禁止|不)(?:再|帮我)?(?:记|保留|保存|存|写入)|"
+        r"保密|撤回|删掉|删除|开玩笑|举例|示例|模拟|打个比方|测试|比如|梦见|梦到|梦里|转述|原话|据说|曾经说|说过|不是真的|"
+        r"邮箱|@|联系方式|微信号|地址|出生时间|姓名[：:]",
+        text,
+    ):
+        return []
+    claims = {}
+    for match in re.finditer(r"[^。！？!?；;\n]+[。！？!?；;]?", text):
+        sentence = match[0].strip()
+        if not sentence:
+            continue
+        start = match.start() + len(match[0]) - len(match[0].lstrip())
+        full = sentence.rstrip("。！!；;").strip()
+        # An advice request can follow the declaration, but its qualifications
+        # still govern the whole sentence, including any proposed withdrawal.
+        body = re.split(
+            r"[，,]\s*(?=(?:请)?(?:帮我看看|想看看|想问|接下来|该怎么|怎么办|有什么建议))",
+            full,
+            maxsplit=1,
+        )[0]
+        feedback = re.fullmatch(
+            r"(?:我觉得)?这(?:份|个|次)解读(?:让我)?(很准|不准|有共鸣|没有共鸣)", body
+        )
+        change = _DATED_CHANGE.fullmatch(body)
+        # “这次解读很准” identifies a reading and “今天入职了” dates an event.
+        if _TEMPORARY.search(full, len(body) if feedback or change else 0):
+            return []
+        op = "remember"
+        if feedback:
+            key = "reading.feedback"
+            value = "resonated" if feedback[1] in ("很准", "有共鸣") else "not_resonated"
+        elif withdrawal := re.fullmatch(r"我(?:现在|已经)?不再关注(.+?)了?", body):
+            key, value, op = "concern.current", withdrawal[1], "forget"
+        elif re.fullmatch(
+            r"我(?:现在|已经)?(?:不再|不在|没有在|没在|不)(?:找新?工作|求职)了?", body
+        ):
+            key, value, op = "career.status", "在找工作", "forget"
+        else:
+            if re.search(
+                r"不(?!再找了[。！!；;]?$)|没|并非|从未|并未|除非|倘若|假定|若是|似乎|说错|记错|其实不是",
+                sentence,
+            ):
+                return []
+            if _QUESTION.search(body):
+                if re.match(
+                    r"^(?:请)?(?:帮我看看|想看看|想问|接下来|该怎么|怎么办|有什么建议)", body
+                ):
+                    continue
+                return []
+            if change:
+                body = "我" + change[1]
+            if not body.startswith("我") or not (parsed := _latest(body)):
+                return []
+            key, value = parsed
+        if KEYS[key].get("requires_explicit") or not valid_value(key, value):
+            return []
+        claim = Claim(op, key, value, start, start + len(sentence))
+        claims[claim.target] = claim
+    return sorted(claims.values(), key=lambda c: c.start)

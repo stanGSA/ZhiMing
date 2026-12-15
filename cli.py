@@ -47,7 +47,9 @@ def draw(
 
         async def run_once():
             try:
-                return await runtime.turn(question)
+                outcome = await runtime.turn(question)
+                runtime.finish_conversation()
+                return outcome
             finally:
                 await runtime.close_model()
 
@@ -115,6 +117,7 @@ def chat(
                 )
                 continue
             if text == "/new":
+                runtime.finish_conversation()
                 runtime.session.state.clear()
                 runtime.session.cache.clear()
                 runtime.session.raw_inputs.clear()
@@ -134,6 +137,7 @@ def chat(
         async def run_chat():
             try:
                 await interact()
+                runtime.finish_conversation()
             finally:
                 await runtime.close_model()
 

@@ -16,6 +16,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from datetime import date as CalendarDate
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Literal
@@ -32,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app import ROOT, Runtime, create_runtime
+from app import ROOT, Runtime, build_memory_writer, create_runtime
 from common.birth_sampling import (
     TimePeriod,
     is_valid_clock_minute,
@@ -48,6 +49,7 @@ from common.safety import AMBIGUOUS_DISTRESS, CRISIS
 from common.schemas import ReadInput
 from common.time_utils import NeedsInput
 from harness.failures import failure
+from harness.llm import AnthropicModel, OpenAIModel
 from harness.progress import progress_label
 from harness.trace import Tracer
 from memory.accounts import (
@@ -64,6 +66,8 @@ from memory.accounts import (
     verify_password,
 )
 from memory.claims import COMMAND_PREFIX, parse_claim
+from memory.consolidate import Consolidator
+from memory.episodes import SYSTEM_LABELS
 from memory.intent import HISTORY_HINT, history_intent
 from memory.store import Store
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
@@ -89,14 +93,6 @@ PAGES = {
     "name": "name.html",
     "dream": "dream.html",
     "daily": "daily.html",
-}
-SYSTEM_LABELS = {
-    "bazi": "八字",
-    "astro": "西方占星",
-    "tarot": "塔罗",
-    "name": "姓名五格",
-    "dream": "解梦",
-    "daily": "每日运势",
 }
 # Only these consultations use the birth form; tarot, dreams and names never receive it.
 BIRTH_SYSTEMS = ("auto", "bazi", "astro", "daily")
@@ -678,6 +674,7 @@ class BrowserSession:
     active_birth_requests: set[str] = field(default_factory=set)
     birth_stale: bool = False
     session_revision: int = 0
+    memory_refresh_pending: bool = False
     # The signed-in account ({"email", "created_at"}); None for a guest. Root sessions only.
     account: dict | None = None
     # Server-private sampled HH:MM when the user chose a fuzzy time period. Root sessions only.
@@ -691,6 +688,7 @@ def create_web_app(
     public_origin: str | None = None,
     share_password: str | None = None,
     demo_only: bool = False,
+    memory_writer_factory=None,
     extra_hosts: tuple[str, ...] = (),
     embed_ancestors: tuple[str, ...] = (),
 ) -> FastAPI:
@@ -748,6 +746,7 @@ def create_web_app(
     instance = secrets.token_hex(4)
     extended: dict[str, float] = {}
     account_db: list[AccountStore] = []
+    worker: Consolidator | None = None
     checkpoints: dict[str, object] = {"task": None, "again": False}
 
     def accounts() -> AccountStore:
@@ -762,13 +761,41 @@ def create_web_app(
     def keys_of(root_session):
         return [key for key, value in sessions.items() if value is root_session]
 
+    def memory_changed(user_id):
+        owner = accounts_live.get(user_id)
+        if owner:
+            for context in family(owner):
+                if context.lock.locked():
+                    context.memory_refresh_pending = True
+                else:
+                    refresh_memory(context)
+
+    def finish_conversation(context):
+        if (context.owner or context).account is None:
+            return
+        online = (
+            context.provider != "demo"
+            and not demo_only
+            and (
+                memory_writer_factory is not None
+                or isinstance(context.runtime.model, (OpenAIModel, AnthropicModel))
+            )
+        )
+        if context.runtime.finish_conversation(online=online) and worker:
+            worker.wake.set()
+
+    def cancel_extraction(user_id):
+        if worker:
+            worker.cancel(user_id)
+
     async def purge_expired(adopt: bool = False):
         async with cleanup_lock:
             store = Store(root / config["paths"]["app_db"])
             try:
                 now = time.time()
                 discard_trace_copies(store)
-                store.memory.expire_due()
+                for uid in store.memory.expire_due():
+                    memory_changed(uid)
                 if adopt:
                     # Pre-lease records exist only before the first start of this version.
                     store.adopt_web_identities(now + MAX_IDLE)
@@ -804,6 +831,9 @@ def create_web_app(
                 if (idle or not keys_of(root_session)) and not any(
                     c.lock.locked() for c in family(root_session)
                 ):
+                    if idle and keys_of(root_session):
+                        for context in family(root_session):
+                            finish_conversation(context)
                     await release(root_session)
 
     async def purge_safely():
@@ -858,20 +888,31 @@ def create_web_app(
 
     @asynccontextmanager
     async def lifespan(_app):
+        nonlocal worker
         await purge_expired(adopt=True)
+        factory = memory_writer_factory
+        if not factory and not demo_only and config["llm"]["provider"] != "demo":
+            factory = partial(build_memory_writer, root, config)
+
+        worker = Consolidator(accounts(), None if demo_only else factory, memory_changed)
+        background = asyncio.create_task(worker.run())
         cleanup = asyncio.create_task(reap())
-        yield
-        cleanup.cancel()
-        await asyncio.gather(cleanup, return_exceptions=True)
-        for root_session in live_roots():
-            for context in family(root_session):
-                await close(context)
-        sessions.clear()
-        accounts_live.clear()
-        if checkpoints["task"] is not None:
-            await asyncio.gather(checkpoints["task"], return_exceptions=True)
-        if account_db:
-            account_db.pop().close()
+        try:
+            yield
+        finally:
+            cleanup.cancel()
+            background.cancel()
+            await asyncio.gather(cleanup, background, return_exceptions=True)
+            worker = None
+            for root_session in live_roots():
+                for context in family(root_session):
+                    await close(context)
+            sessions.clear()
+            accounts_live.clear()
+            if checkpoints["task"] is not None:
+                await asyncio.gather(checkpoints["task"], return_exceptions=True)
+            if account_db:
+                account_db.pop().close()
 
     app = FastAPI(title="知命", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
@@ -1989,6 +2030,8 @@ def create_web_app(
                 if session.progress.full():
                     session.progress.get_nowait()
                 session.progress.put_nowait(None)
+                if session.memory_refresh_pending:
+                    refresh_memory(session)
         return state(session)
 
     @app.post("/api/new")
@@ -2006,8 +2049,16 @@ def create_web_app(
             session.user_id, chosen, signed_in=(session.owner or session).account is not None
         )
         replacement.session.safety_pending = session.runtime.session.safety_pending
+        try:
+            finish_conversation(session)
+        except Exception:
+            await replacement.close_model()
+            replacement.close()
+            raise
         await close(session)
         session.runtime = replacement
+        if session.memory_refresh_pending:
+            refresh_memory(session)
         session.session_revision += 1
         attach_progress(session)
         session.provider = chosen
@@ -2046,6 +2097,7 @@ def create_web_app(
         async with every_lock(session):
             try:
                 session.runtime.forget(compact=False)
+                cancel_extraction(session.user_id)
             except OSError as exc:
                 raise records_not_removed() from exc
             checkpoint_later()
@@ -2063,6 +2115,7 @@ def create_web_app(
                     context.runtime.session.cache.clear()
                     context.runtime.session.user_messages.clear()
                     context.runtime.session.raw_inputs.clear()
+                    context.runtime.session.memory_records.clear()
                     context.runtime.session.core_facts = ()
                 context.runtime.session.birth_binding = None
                 context.runtime.session.pinned_reading_id = None
@@ -2144,6 +2197,8 @@ def create_web_app(
         """Under every_lock: nothing on the page, in a conversation or in the model's memory
         note may refer to deleted records. Clears state in memory; never rebuilds a runtime,
         so it cannot fail half-way for want of a model configuration."""
+        if reading_ids:
+            cancel_extraction(root_session.user_id)
         scrub_traces(root_session.user_id, reading_ids)
         for context in family(root_session):
             if reading_ids:
@@ -2162,6 +2217,7 @@ def create_web_app(
         target.cache.clear()
         target.user_messages.clear()
         target.raw_inputs.clear()
+        target.memory_records.clear()
         target.pending_picks = None
         target.pinned_reading_id = None
         target.birth_binding = None
@@ -2176,6 +2232,7 @@ def create_web_app(
         context.birth_stale = False
 
     def refresh_memory(context):
+        context.memory_refresh_pending = False
         owner = context.owner or context
         enabled = owner.account is None or accounts().memory_settings(owner.user_id)["enabled"]
         context.runtime.refresh_memory(include_recent=enabled)
@@ -2274,8 +2331,10 @@ def create_web_app(
     def invalidate_memory_inputs(owner):
         # Called under every_lock. A new grant must never pick up evidence from an
         # earlier grant, even in another feature or another tab on the same account.
+        cancel_extraction(owner.user_id)
         for context in family(owner):
             context.runtime.session.raw_inputs.clear()
+            context.runtime.session.memory_records.clear()
             refresh_memory(context)
 
     @app.get("/api/memory")
@@ -2668,6 +2727,7 @@ def create_web_app(
             # Traces, then records, then the account: a failure leaves the account usable.
             try:
                 owner.runtime.forget(compact=False)
+                cancel_extraction(owner.user_id)
             except OSError as exc:
                 raise records_not_removed() from exc
             accounts().delete(owner.user_id)

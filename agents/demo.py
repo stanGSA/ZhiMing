@@ -60,7 +60,9 @@ class DemoModel:
                 (r["data"] for r in results if r["ok"] and "snapshot" in r["data"]), None
             )
             if not snapshot:
-                return call("peek_reading", {"reading_id": located["items"][0]["ref"]})
+                item = located["items"][0]
+                rid = item["reading_ids"][-1] if item.get("reading_ids") else item["ref"]
+                return call("peek_reading", {"reading_id": rid})
             return ModelResponse(
                 text=snapshot["snapshot"] or f"当时的解读没有可展示的计算事实[{snapshot['ref']}]。"
             )

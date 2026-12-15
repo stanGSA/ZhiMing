@@ -373,6 +373,7 @@ class SQLiteRetriever:
                 question_type=None,
                 systems=spec.get("systems", []),
                 key=key,
+                scope=fact["scope"],
                 value=fact["value"],
                 confirmed_at=fact["confirmed_at"],
                 created_at=fact["confirmed_at"],

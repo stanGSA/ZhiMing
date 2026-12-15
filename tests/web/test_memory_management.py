@@ -195,9 +195,13 @@ async def test_record_actions_require_the_initiating_page_and_keep_other_account
         assert download.json()["memory"]["facts"][0]["fact_id"] == "retained"
         restarted = await other.post("/api/new", json={"system": "tarot"})
         assert restarted.json()["session_epoch"] != result["session_epoch"]
+        finished = (await other.get("/api/memory")).json()
+        assert finished == {**before, "episodes": finished["episodes"]}
+        (episode,) = finished["episodes"]
+        assert episode["reading_ids"] == [rid] and episode["session_id"] == result["session_epoch"]
         assert (await other.get("/api/export", headers=current)).status_code == 409
         assert (await other.delete("/api/session", headers=current)).status_code == 409
-        assert (await other.get("/api/memory")).json() == before
+        assert (await other.get("/api/memory")).json() == finished
 
 
 async def test_busy_feature_rejects_memory_mutation_and_other_device_can_disable(site):

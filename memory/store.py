@@ -266,6 +266,11 @@ class Store:
                     ),
                 )
 
+        if memory_generation is not None:
+            session.memory_records.append(
+                (memory_generation, "reading", state["active_reading_id"])
+            )
+
     def specialist_reports(self, user_id: str, reading_id: str) -> dict:
         rows = self.db.execute(
             "SELECT s.system, s.report_json FROM specialist_reports s "
@@ -393,6 +398,8 @@ class Store:
             self._index_and_count(
                 session.user_id, memory_items, memory_generation, response_id=response_id
             )
+        if memory_generation is not None:
+            session.memory_records.append((memory_generation, "response", response_id))
         return response_id
 
     @staticmethod

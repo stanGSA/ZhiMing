@@ -1,4 +1,4 @@
-# Phase 2 accepts only explicit, user-scoped claims.
+# Implicit statements also need a complete, supported first-person sentence.
 style.length:        {category: preference, type: enum, values: [brief, detailed], core: true, importance: 0.8}
 style.tone:          {category: preference, type: enum, values: [direct, gentle], core: true}
 tarot.spread:        {category: preference, type: enum, values: [single, three_card, decision], systems: [tarot], requires_explicit: true}
@@ -7,3 +7,4 @@ study.status:        {category: context, type: text, max_len: 60, ttl_days: 180}
 relocation.plan:     {category: context, type: text, max_len: 60, ttl_days: 120}
 relationship.status: {category: context, type: text, max_len: 30, ttl_days: 180, requires_explicit: true}
 concern.current:     {category: goal, type: text, max_len: 80, ttl_days: 90, cardinality: multi}
+reading.feedback:    {category: feedback, type: enum, values: [resonated, not_resonated], scope: reading}

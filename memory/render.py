@@ -39,7 +39,10 @@ def core_note(
     # when over budget instead of truncating a fact or altering a profile value.
     for fact in selected:
         if KEYS[fact["key"]].get("type") == "enum":
-            note["memory"].append({"key": fact["key"], "value": fact["value"]})
+            entry = {"key": fact["key"], "value": fact["value"]}
+            if fact["key"] == "reading.feedback":
+                entry["scope"] = fact["scope"]
+            note["memory"].append(entry)
             if len(encode()) > CORE_LIMIT:
                 note["memory"].pop()
     for key, value in profile.items():
@@ -60,6 +63,8 @@ def locator(item: dict, alias: str) -> dict:
     data = {"ref": alias, "kind": item["kind"], "item_id": item["item_id"]}
     if item["kind"] == "fact":
         data.update(key=item["key"], value=item["value"], confirmed_at=item["confirmed_at"])
+        if item["key"] == "reading.feedback":
+            data["scope"] = item["scope"]
     else:
         data["created_at"] = item["created_at"]
         if item["kind"] == "episode":

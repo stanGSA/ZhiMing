@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from memory.claims import equivalent_values
 from memory.retrieval import index_item, index_readings
 
 if TYPE_CHECKING:
@@ -87,6 +88,11 @@ class MemoryStore:
         # Existing phase-one rows have no ordering information beyond confirmed_at.
         # Keep the original source and evidence unchanged on a later confirmation.
         additions = {
+            "memory_jobs": {
+                "extractor": "TEXT NOT NULL DEFAULT 'rules'",
+                "available_at": "TEXT",
+                "lease": "TEXT",
+            },
             "memory_facts": {
                 "confirmed_session": "TEXT",
                 "confirmed_sequence": "INTEGER",
@@ -236,6 +242,34 @@ class MemoryStore:
             ),
         )
 
+    def claim_event(
+        self, user_id: str, message_id: str, claim: Claim
+    ) -> tuple[str, sqlite3.Row | None]:
+        """Use the same decision identity during screening and transactional replay."""
+        key, item = claim.target
+        fields = [user_id, key, message_id]
+        legacy = _hash(json.dumps(fields))
+        # Earlier versions processed at most one item per key. Respect their
+        # existing decisions without recording the raw item or message ID.
+        event_id = _hash(json.dumps([*fields, item])) if item is not None else legacy
+        previous = self.db.execute(
+            "SELECT fact_id FROM memory_events WHERE user_id=? AND event_id IN (?,?)",
+            (user_id, event_id, legacy),
+        ).fetchone()
+        return event_id, previous
+
+    def withdrawal_markers(
+        self, user_id: str, key: str, scope: str, value: str | None, *, any_value: bool = False
+    ) -> sqlite3.Cursor:
+        """Include whole-field withdrawals and hashes of previously supported spellings."""
+        hashes = [_hash(v) for v in equivalent_values(key, value)]
+        return self.db.execute(
+            "SELECT retracted_at,source_session,source_sequence FROM memory_tombstones "
+            "WHERE user_id=? AND key=? AND scope=? "
+            "AND (? OR value_hash='' OR value_hash IN (SELECT value FROM json_each(?)))",
+            (user_id, key, scope, any_value, json.dumps(hashes)),
+        )
+
     def apply_claim(
         self,
         user_id: str,
@@ -249,24 +283,23 @@ class MemoryStore:
     ) -> dict:
         """Check trusted input against its parsed claim, then reconcile it exactly once."""
         from memory.accounts import StaleMemoryError
-        from memory.claims import KEYS, parse_claim
+        from memory.claims import KEYS, automatic_claims, parse_claim
 
         if actor not in ("user_explicit", "consolidator", "ui"):
             raise ValueError("Unknown memory actor")
         if source["generation"] != generation:
             raise StaleMemoryError("该消息不属于当前记忆授权。")
-        parsed = parse_claim(source["text"])
+        implicit = actor == "consolidator"
+        supported = (
+            claim in automatic_claims(source["text"])
+            if implicit
+            else claim == parse_claim(source["text"])
+        )
         key = claim.key if claim.key in KEYS else ""
-        # One explicit decision per original message and key. The event stores
-        # neither a second copy of the evidence nor the original message id.
-        event_id = _hash(json.dumps([user_id, key, source["message_id"]]))
         with self._write():
             self.require_grant(user_id, generation)
-            previous = self.db.execute(
-                "SELECT fact_id FROM memory_events WHERE user_id=? AND event_id=?",
-                (user_id, event_id),
-            ).fetchone()
-            if parsed != claim:
+            event_id, previous = self.claim_event(user_id, source["message_id"], claim)
+            if not supported:
                 # Do not let fabricated offsets consume a later, valid retry.
                 result = ("REJECT", "invalid_evidence", None, 0)
                 event_id = None
@@ -274,7 +307,7 @@ class MemoryStore:
                 return dict(op="NOOP", key=key, reason="duplicate", fact_id=previous[0], count=0)
             elif claim.op == "reject":
                 result = ("REJECT", claim.reason or "unsupported", None, 0)
-            elif not key or KEYS[key].get("scope", "user") != "user":
+            elif not key or (KEYS[key].get("scope") == "reading" and not implicit):
                 result = ("REJECT", "unsupported", None, 0)
             else:
                 self.expire_due(user_id)
@@ -296,6 +329,17 @@ class MemoryStore:
         spec: dict,
     ) -> tuple[str, str, str | None, int]:
         key, value = claim.key, claim.value
+        scope = "user"
+        if spec.get("scope") == "reading":
+            rid = source.get("reading_id")
+            if (
+                not rid
+                or not self.db.execute(
+                    "SELECT 1 FROM readings WHERE user_id=? AND reading_id=?", (user_id, rid)
+                ).fetchone()
+            ):
+                return "REJECT", "missing_reading", None, 0
+            scope = f"reading:{rid}"
         evidence = source["text"][claim.start : claim.end]
         timestamp = datetime.fromisoformat(source["created_at"])
         if not evidence or timestamp.tzinfo is None:
@@ -306,9 +350,9 @@ class MemoryStore:
         correcting_multi = multi and claim.op == "correct"
         forgetting = claim.op == "forget"
         rows = self.db.execute(
-            "SELECT * FROM memory_facts WHERE user_id=? AND key=? AND scope='user' "
+            "SELECT * FROM memory_facts WHERE user_id=? AND key=? AND scope=? "
             "AND status='active' AND valid_to IS NULL",
-            (user_id, key),
+            (user_id, key, scope),
         ).fetchall()
         selected = None
         if fact_id is not None:
@@ -335,6 +379,10 @@ class MemoryStore:
             matches = [r for r in rows if r["value"] in evidence]
             if len(matches) > 1:
                 return "REJECT", "ambiguous", None, 0
+            if not matches and fact_id is None:
+                # Even before its first extraction, a named item can be withdrawn.
+                self._tombstone(user_id, key, scope, _hash(value), at, session_id, sequence)
+                return "NOOP", "not_found", None, 0
             if not matches or matches[0]["value"] != value:
                 return "REJECT", "not_found", None, 0
         if selected is not None:
@@ -351,10 +399,8 @@ class MemoryStore:
         value_hash = _hash(value) if value else ""
         # A later withdrawal may have changed which item appears to be the
         # sole candidate. This only matters when inferring the correction target.
-        markers = self.db.execute(
-            "SELECT * FROM memory_tombstones WHERE user_id=? AND key=? AND scope='user' "
-            "AND (? OR value_hash IN ('',?))",
-            (user_id, key, correcting_multi and fact_id is None, value_hash),
+        markers = self.withdrawal_markers(
+            user_id, key, scope, value, any_value=correcting_multi and fact_id is None
         )
         if any(
             outdated(m["retracted_at"], m["source_session"], m["source_sequence"]) for m in markers
@@ -379,7 +425,13 @@ class MemoryStore:
                     != requested
                 ):
                     return "REJECT", "not_found", None, 0
-            if value and rows and rows[0]["value"] != value:
+            if value and rows and rows[0]["value"] not in equivalent_values(key, value):
+                # The user can deny an earlier, still pending job search while
+                # their current status is e.g. employed. Fence only the denied
+                # value without retiring or reconfirming the unrelated record.
+                if fact_id is None and key == "career.status":
+                    self._tombstone(user_id, key, scope, value_hash, at, session_id, sequence)
+                    return "NOOP", "not_found", None, 0
                 return "REJECT", "not_found", None, 0
             if fact_id is not None and not rows:
                 return "REJECT", "not_found", None, 0
@@ -388,7 +440,7 @@ class MemoryStore:
             # A withdrawn single-valued field must not be repopulated by a
             # delayed, different value from before this withdrawal.
             marker = "" if rows and not multi else value_hash
-            self._tombstone(user_id, key, "user", marker, at, session_id, sequence)
+            self._tombstone(user_id, key, scope, marker, at, session_id, sequence)
             if not rows:
                 return "NOOP", "not_found", None, 0
             return "RETRACT", "forgotten", rows[0]["fact_id"] if len(rows) == 1 else None, len(rows)
@@ -398,7 +450,7 @@ class MemoryStore:
         expires = (timestamp + timedelta(days=ttl)).isoformat() if ttl else None
         if expires and expires <= _now().isoformat():
             return "NOOP", "stale_source", None, 0
-        if previous and previous["value"] == value:
+        if previous and previous["value"] in equivalent_values(key, value):
             self.db.execute(
                 "UPDATE memory_facts SET confirmed_at=?,confirmed_session=?,confirmed_sequence=?,"
                 "expires_at=? WHERE user_id=? AND fact_id=?",
@@ -427,11 +479,12 @@ class MemoryStore:
             "INSERT INTO memory_facts(fact_id,user_id,key,scope,cardinality,value,evidence,"
             "source_message_id,evidence_start,evidence_end,source_session,actor,valid_from,"
             "known_at,confirmed_at,confirmed_session,confirmed_sequence,expires_at,status,importance,pinned) "
-            "VALUES(?,?,?,'user',?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?)",
             (
                 identity,
                 user_id,
                 key,
+                scope,
                 spec.get("cardinality", "single"),
                 value,
                 evidence,
@@ -511,7 +564,7 @@ class MemoryStore:
             "DELETE FROM memory_fts WHERE user_id=? AND kind='fact' AND item_id=?", owner
         )
 
-    def expire_due(self, user_id: str | None = None) -> None:
+    def expire_due(self, user_id: str | None = None) -> set[str]:
         """Expire by confirmation time; do not infer when a real-world fact ceased to be true."""
         now = _now()
         cutoff = (now - timedelta(days=30)).isoformat()
@@ -523,7 +576,7 @@ class MemoryStore:
             f"SELECT 1 FROM memory_facts WHERE (({due}) OR ({purge})){scope} LIMIT 1",
             (now.isoformat(), cutoff, *owner),
         ).fetchone():
-            return
+            return set()
         with self._write():
             rows = self.db.execute(
                 f"SELECT * FROM memory_facts WHERE {due}{scope}", (now.isoformat(), *owner)
@@ -537,6 +590,7 @@ class MemoryStore:
             ).fetchall()
             for row in removed:
                 self._remove_links(row["user_id"], row["fact_id"])
+        return {r["user_id"] for r in rows}
 
     def invalidate(self, user_id: str, *, disable: bool = False) -> None:
         # Jobs may hold multiple messages. Discard the entire old batch even if
@@ -646,37 +700,14 @@ class MemoryStore:
         )
 
     def _prune_episode(self, user_id: str, episode: sqlite3.Row) -> None:
-        identity = (user_id, episode["episode_id"])
-        self.db.execute(
-            "DELETE FROM memory_fts WHERE user_id=? AND kind='episode' AND item_id=?", identity
-        )
-        # The previous digest and topics may contain the deleted question. Only
-        # derive the replacement from surviving records owned by this user.
-        readings = self.db.execute(
-            "SELECT reading_id,question,question_type,systems_used FROM readings WHERE user_id=? "
-            "AND reading_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,reading_id",
-            (user_id, episode["reading_ids"]),
-        ).fetchall()
-        responses = self.db.execute(
-            "SELECT response_id,question FROM reading_responses WHERE user_id=? "
-            "AND response_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,response_id",
-            (user_id, episode["response_ids"]),
-        ).fetchall()
-        if not readings and not responses:
-            self.db.execute("DELETE FROM episodes WHERE user_id=? AND episode_id=?", identity)
-            return
-        topics = [
-            {"question_type": r["question_type"], "systems": json.loads(r["systems_used"])}
-            for r in readings
-        ]
-        self.db.execute(
-            "UPDATE episodes SET reading_ids=?,response_ids=?,topics=?,digest=? "
-            "WHERE user_id=? AND episode_id=?",
-            (
-                json.dumps([r["reading_id"] for r in readings]),
-                json.dumps([r["response_id"] for r in responses]),
-                json.dumps(topics, ensure_ascii=False),
-                "\n".join(r["question"] for r in [*readings, *responses]),
-                *identity,
-            ),
+        from memory.episodes import write_episode
+
+        write_episode(
+            self.db,
+            user_id,
+            episode["session_id"],
+            json.loads(episode["reading_ids"]),
+            json.loads(episode["response_ids"]),
+            enabled=self.enabled(user_id),
+            existing=episode,
         )

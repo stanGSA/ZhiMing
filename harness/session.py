@@ -20,6 +20,7 @@ class RawInput(TypedDict):
     sequence: int
     generation: int
     message_index: NotRequired[int]
+    reading_id: NotRequired[str]
 
 
 def valid_timezone(name: Any) -> bool:
@@ -54,6 +55,8 @@ class Session:
     user_messages: list[str] = field(default_factory=list)
     # Long-term memory evidence stays in the parent only, outside model-visible state.
     raw_inputs: list[RawInput] = field(default_factory=list, repr=False)
+    # Committed record IDs under the grant at save time. Never inherited by a child.
+    memory_records: list[tuple[int, str, str]] = field(default_factory=list, repr=False)
     input_sequence: int = 0
     # Defaults for this account, separate from persistent calculation settings.
     core_facts: tuple[tuple[str, str], ...] = field(default=(), repr=False)
@@ -170,6 +173,8 @@ class Session:
         self.state["asked_this_turn"] = False
         if source := self.capture_input(raw_input, memory_generation):
             source["message_index"] = len(self.user_messages) - 1
+            if self.pinned_reading_id:
+                source["reading_id"] = self.pinned_reading_id
 
     def capture_input(
         self, raw_input: str | None, memory_generation: int | None

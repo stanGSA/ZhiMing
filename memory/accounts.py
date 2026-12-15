@@ -23,7 +23,7 @@ from pathlib import Path
 from memory.facts import MemoryStore
 
 # Bump when the privacy notice (web_static/privacy.html) changes in substance.
-PRIVACY_VERSION = "2026-12-15.3"
+PRIVACY_VERSION = "2026-12-15.4"
 SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 EMAIL_LOCAL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+")
 EMAIL_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
@@ -248,7 +248,7 @@ class AccountStore:
 
     @contextmanager
     def memory_job_write(
-        self, user_id: str, job_id: str, generation: int
+        self, user_id: str, job_id: str, generation: int, *, lease: str | None = None
     ) -> Iterator[sqlite3.Connection]:
         """Authorize a completed job and commit its result once, in the same transaction.
 
@@ -259,11 +259,11 @@ class AccountStore:
             self.db.execute("BEGIN IMMEDIATE")
             claimed = self.db.execute(
                 "DELETE FROM memory_jobs WHERE user_id=? AND job_id=? AND memory_generation=? "
-                "AND consent_version=? AND EXISTS (SELECT 1 FROM accounts a "
+                "AND lease IS ? AND consent_version=? AND EXISTS (SELECT 1 FROM accounts a "
                 "WHERE a.user_id=memory_jobs.user_id AND a.memory_enabled=1 "
                 "AND a.memory_generation=memory_jobs.memory_generation "
                 "AND a.memory_consent_version=memory_jobs.consent_version)",
-                (user_id, job_id, generation, PRIVACY_VERSION),
+                (user_id, job_id, generation, lease, PRIVACY_VERSION),
             ).rowcount
             if not claimed:
                 raise StaleMemoryError("记忆任务已失效。")
