@@ -64,6 +64,7 @@ from memory.accounts import (
     verify_password,
 )
 from memory.claims import COMMAND_PREFIX, parse_claim
+from memory.intent import HISTORY_HINT, history_intent
 from memory.store import Store
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
 from plugins.bazi.calculator import GAN, GAN_WX, WX, compute_bazi, ten_god
@@ -241,6 +242,8 @@ class ChatInput(BaseModel):
     # The browser can send a composed prompt with no user-authored part at all.
     raw_input: str | None = Field(default=None, max_length=4000)
     memory_only: bool = False
+    # A preflighted lookup must never turn into a draw when its selection expires.
+    history_only: bool = False
     expected_generation: int | None = Field(default=None, ge=0, strict=True)
     system: SystemName = "auto"
     reading_id: str | None = Field(default=None, min_length=1, max_length=80)
@@ -1473,6 +1476,8 @@ def create_web_app(
             "account": owner.account,
             "session_epoch": session.runtime.session.id,
             "memory_command_prefix": COMMAND_PREFIX,
+            "history_hint": HISTORY_HINT,
+            "history_pending": bool(session.runtime.session.history_pending),
             "memory_generation": (
                 accounts().memory_settings(owner.user_id)["generation"] if owner.account else None
             ),
@@ -1593,10 +1598,20 @@ def create_web_app(
     @app.post("/api/chat")
     async def chat(body: ChatInput, request: Request):
         is_command = body.memory_only or bool(body.raw_input and parse_claim(body.raw_input))
-        session = get_session(request, body.system, require_epoch=is_command)
+        intent = "" if body.reading_id else history_intent(body.raw_input or body.message)
+        session = get_session(
+            request, body.system, require_epoch=is_command or body.history_only or bool(intent)
+        )
         owner = session.owner or session
         available(session)
         async with session.lock:
+            target = session.runtime.session
+            pending = target.history_pending if not body.reading_id and not intent else None
+            # Answering a disambiguation continues the previous lookup or comparison.
+            # The latter already has a draw or chart, so neither needs a new form.
+            history_only = bool(pending) or intent == "query"
+            if body.history_only and (not history_only or is_command):
+                raise HTTPException(409, "历史查询已变化，请核对后重新提问。")
             saved_target = None
             if body.reading_id:
                 saved_target = session.runtime.store.get_reading(session.user_id, body.reading_id)
@@ -1619,7 +1634,7 @@ def create_web_app(
             try:
                 # The direct/demo chart path also passes safety before any computation.
                 safety_profile = {}
-                if body.birth.location_id:
+                if not history_only and body.birth.location_id:
                     safety_profile["tz"] = selected_region(body.birth.location_id)["tz"]
                 safety = await session.runtime.safety_response(body.message, safety_profile)
                 shared_safety(session)
@@ -1638,19 +1653,26 @@ def create_web_app(
                     return {**state(session), "busy": False}
                 settings = accounts().memory_settings(owner.user_id) if owner.account else None
                 generation = settings["generation"] if settings and settings["enabled"] else None
+                if (
+                    (is_command or history_only or intent == "compare")
+                    and settings
+                    and (
+                        body.expected_generation != settings["generation"]
+                        or not request.headers.get("x-zhiming-session-epoch")
+                    )
+                ):
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "memory_changed",
+                            "message": "记忆设置已变化，操作已取消。请刷新后重新确认。",
+                        },
+                    )
                 # A standalone command is not a new reading or a request to restore one.
                 # Do this before mutating form, birth, draw or follow-up state.
                 if is_command:
                     if not owner.account:
                         raise HTTPException(403, "登录后可在「我的记忆」中开启长期记忆。")
-                    if body.expected_generation != settings["generation"]:
-                        raise HTTPException(
-                            409,
-                            {
-                                "code": "memory_changed",
-                                "message": "记忆设置已变化，操作已取消。请刷新后重新确认。",
-                            },
-                        )
                     for context in family(owner):
                         if context is not session:
                             available(context)
@@ -1673,9 +1695,23 @@ def create_web_app(
                         ]
                     )
                     return {**state(session), "busy": False}
+                # A delayed ordinary question may run, but cannot read or write
+                # memory under a newer grant. Legacy clients omit this field.
+                evidence_current = (
+                    "expected_generation" not in body.model_fields_set
+                    or body.expected_generation == generation
+                )
+                if saved_target:
+                    # A deliberate choice in 足迹 supersedes any unfinished disambiguation.
+                    target.history.clear(target)
+                target.pinned_reading_id = body.reading_id
+                target.history_system = None if body.system == "auto" else body.system
+                target.history_intent = pending["intent"] if pending else intent
                 if (
                     body.system == "tarot"
+                    and not history_only
                     and generation is not None
+                    and evidence_current
                     and "spread" not in body.model_fields_set
                     and not body.picks
                     and not saved_target
@@ -1684,7 +1720,7 @@ def create_web_app(
                     body.spread = session.runtime.session.preferences.get(
                         "tarot.spread", body.spread
                     )
-                if body.picks:
+                if body.picks and not history_only:
                     # The first draw opens the round; a reply within it keeps its question and
                     # takes the latest choice, as Session.choose_picks does for the reading.
                     session.tarot_round = {
@@ -1695,9 +1731,8 @@ def create_web_app(
                 chart_question = None
                 effective_birth = body.birth
                 resolved_birth = None
-                if not saved_target:
-                    session.runtime.session.pinned_reading_id = None
-                if body.system in BIRTH_SYSTEMS and not saved_target:
+                new_input = not saved_target and not history_only
+                if body.system in BIRTH_SYSTEMS and new_input:
                     async with owner.birth_lock:
                         if "birth" in body.model_fields_set:
                             share_birth(
@@ -1722,7 +1757,7 @@ def create_web_app(
                         birth_version = owner.birth_version
                         owner.active_birth_requests.add(session.system)
                         uses_birth = True
-                if body.system in ("bazi", "astro") and not saved_target:
+                if body.system in ("bazi", "astro") and new_input:
                     try:
                         raw_chart = effective_birth.chart(body.system)
                         raw_chart["birth_version"] = birth_version
@@ -1732,17 +1767,18 @@ def create_web_app(
                     except NeedsInput as exc:
                         session.chart = None
                         chart_question = exc.question
-                evidence = effective_birth.evidence()
-                message = body.message
-                if evidence and body.system in BIRTH_SYSTEMS and not saved_target:
+                evidence = "" if history_only else effective_birth.evidence()
+                message = (body.raw_input or body.message) if history_only else body.message
+                if evidence and body.system in BIRTH_SYSTEMS and new_input:
                     message += "\n\n我在出生信息表中填写的资料：" + evidence + "。"
-                session.runtime.session.state["selected_systems"] = (
-                    [body.system] if body.system != "auto" else None
-                )
-                session.runtime.session.state["selected_spread"] = (
-                    body.spread if body.system == "tarot" else None
-                )
-                if body.system == "tarot":
+                if not history_only:
+                    target.state["selected_systems"] = (
+                        [body.system] if body.system != "auto" else None
+                    )
+                    target.state["selected_spread"] = (
+                        body.spread if body.system == "tarot" else None
+                    )
+                if body.system == "tarot" and not history_only:
                     message += (
                         "\n我选择的牌阵为："
                         + {
@@ -1752,7 +1788,6 @@ def create_web_app(
                         }[body.spread]
                         + "。"
                     )
-                session.runtime.session.pinned_reading_id = body.reading_id
                 if saved_target:
                     try:
                         restored = await session.runtime.registry.run(
@@ -1783,7 +1818,7 @@ def create_web_app(
                     session.runtime.session.birth_binding = None
                     session.runtime.session.birth_version_valid = None
                     message += f"\n本次只追问历史解读 {body.reading_id}；请先read_reading读取该记录，不要重新计算。"
-                elif body.system in BIRTH_SYSTEMS:
+                elif body.system in BIRTH_SYSTEMS and new_input:
                     bind_birth(
                         session,
                         effective_birth,
@@ -1803,9 +1838,13 @@ def create_web_app(
                 session.messages.append(
                     {"role": "user", "text": body.message, "system": body.system}
                 )
-                if session.provider == "demo" and (
-                    body.system in DEMO_UNSUPPORTED
-                    or (saved_target and body.system in ("bazi", "astro"))
+                if (
+                    session.provider == "demo"
+                    and not history_only
+                    and (
+                        body.system in DEMO_UNSUPPORTED
+                        or (saved_target and body.system in ("bazi", "astro"))
+                    )
                 ):
                     # The offline demo only draws tarot; never answer a dream or name with cards.
                     session.messages.append(
@@ -1820,7 +1859,11 @@ def create_web_app(
                         }
                     )
                     return {**state(session), "busy": False}
-                if session.provider == "demo" and body.system in ("bazi", "astro"):
+                if (
+                    session.provider == "demo"
+                    and not history_only
+                    and body.system in ("bazi", "astro")
+                ):
                     if chart_question:
                         answer = chart_question
                     elif body.system == "bazi":
@@ -1863,24 +1906,20 @@ def create_web_app(
                     )
                     return {**state(session), "busy": False}
                 # Set on every request, so a choice never carries over to a later question.
-                session.runtime.session.choose_picks(tuple(body.picks) if body.picks else None)
-                # A delayed ordinary question can still be answered, but its evidence
-                # must not be attributed to a later grant. Older clients omit the field.
-                evidence_current = (
-                    "expected_generation" not in body.model_fields_set
-                    or body.expected_generation == generation
-                )
+                if not history_only:
+                    target.choose_picks(tuple(body.picks) if body.picks else None)
                 try:
                     outcome = await asyncio.wait_for(
                         session.runtime.turn(
                             message,
                             safety_checked=True,
                             raw_input=body.raw_input if evidence_current else None,
-                            memory_generation=generation,
+                            memory_generation=generation if evidence_current else None,
                         ),
                         timeout=360,
                     )
-                    session.last_birth = evidence
+                    if not history_only:
+                        session.last_birth = evidence
                 except TimeoutError:
                     outcome = failure(
                         session.runtime.session,
@@ -1892,6 +1931,11 @@ def create_web_app(
                     logger.exception("Browser turn failed")
                     outcome = None
                     answer = "这次解读暂时未能完成。请检查模型连接，或切换离线演示后重试。"
+                finally:
+                    # Restore the live settings for the next request, including
+                    # a standalone command that will not enter Runtime.turn.
+                    if not evidence_current and generation is not None:
+                        refresh_memory(session)
                 if outcome:
                     answer = outcome.text or "本轮未形成解读，你可以补充信息后继续。"
                     redact_hhmm: str | None = None
@@ -2009,6 +2053,8 @@ def create_web_app(
                 context.session_revision += 1
                 if context is not session:
                     # The database and traces are already removed for the shared identity.
+                    target = context.runtime.session
+                    target.history.clear(target)
                     context.runtime.session.profile = {"version": 0}
                     context.runtime.session.messages = [
                         {"role": "system", "content": context.runtime.system_prompt}
@@ -2110,6 +2156,7 @@ def create_web_app(
     def clear_conversation(context):
         """What a new conversation starts with, keeping the runtime and its model client."""
         target = context.runtime.session
+        target.history.clear(target)
         target.messages = [m for m in target.messages if m["role"] == "system"]
         target.state.clear()
         target.cache.clear()
@@ -2240,7 +2287,10 @@ def create_web_app(
         # Guests also need ordinary narratives to reach the right feature. This
         # decision grants no authority and never captures evidence or calls a model.
         get_session(request, "auto", require_epoch=True)
-        return {"is_command": parse_claim(body.text) is not None}
+        result = {"is_command": parse_claim(body.text) is not None}
+        if intent := history_intent(body.text):
+            result["history_intent"] = intent
+        return result
 
     def check_grant(owner, generation):
         settings = accounts().memory_settings(owner.user_id)

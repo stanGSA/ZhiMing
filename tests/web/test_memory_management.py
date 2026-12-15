@@ -63,7 +63,8 @@ async def test_memory_requires_separate_current_consent_and_rejects_stale_pages(
         )
         assert result.status_code == 422
     assert (await change(client, 0, True)).json()["settings"]["generation"] == 1
-    assert len(recent(runtimes[-1])) == 1
+    assert not recent(runtimes[-1])
+    assert len(runtimes[-1].store.recent_readings(runtimes[-1].session.user_id)) == 1
     stale = await change(client, 0, False, clear=True)
     assert stale.status_code == 409 and stale.json()["detail"]["code"] == "memory_changed"
     assert (await client.get("/api/memory")).json()["settings"]["enabled"]
@@ -77,7 +78,7 @@ async def test_capture_uses_only_authorized_raw_messages_across_feature_pages(si
     root, tarot = runtimes
     assert not tarot.session.raw_inputs
     await change(client, 0, True)
-    assert recent(root) == recent(tarot) and len(recent(tarot)) == 1
+    assert recent(root) == recent(tarot) == []
     reply = {
         "system": "tarot",
         "message": "第二张牌具体什么意思？",
@@ -100,7 +101,8 @@ async def test_capture_uses_only_authorized_raw_messages_across_feature_pages(si
     await client.post("/api/chat", json={"message": "重新开启后的问题"})
     assert [r["generation"] for r in root.session.raw_inputs] == [3]
     user = root.session.user_id
-    assert not any(rows(root.store, t, user) for t in TABLES)
+    assert not any(rows(root.store, t, user) for t in TABLES if t != "memory_fts")
+    assert {row["kind"] for row in rows(root.store, "memory_fts", user)} == {"reading", "response"}
     cleared = await client.delete(
         "/api/session", headers={"X-Zhiming-Session-Epoch": root.session.id}
     )

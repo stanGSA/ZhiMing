@@ -76,6 +76,8 @@ class Guard:
             )
         if session.role not in tool.roles:
             return None, ToolResult.failure("permission_denied", "当前角色无权调用该工具"), ""
+        if session.tool_gate and (error := session.tool_gate(session, call.name)):
+            return None, ToolResult.failure("validation_failed", error), ""
         if session.partition and tool.partition not in (None, session.partition):
             return None, ToolResult.failure("partition_denied", "不能访问其他体系的工具"), ""
         try:

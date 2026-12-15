@@ -151,6 +151,36 @@ async def run_turn(
 
     last_input, last_count = None, 0
     failed_attempts: dict[tuple, int] = {}
+
+    def stale_context():
+        return failure(
+            session, "context_changed", "context_changed", "账号或记忆已变化，请刷新后重新提问。"
+        )
+
+    def rejected_text(error):
+        # A rewritten claim must not reset the retry counter or become context.
+        key = (getattr(error, "retry_key", "text_validation"),)
+        count = failed_attempts.get(key, 0) + 1
+        failed_attempts[key] = count
+        tracer.log(session, "text_rejected", step=step, attempts=count)
+        if count >= REPEATED_FAILURE_LIMIT:
+            tracer.log(
+                session,
+                "repeated_failure_limit",
+                step=step,
+                tool="text",
+                code="validation_failed",
+                attempts=count,
+            )
+            return failure(
+                session,
+                "retry_limit",
+                "repeated_text_failure",
+                "连续三次未能核实回答中的事实，本轮已停止。请核对记录后重试。",
+            )
+        session.messages.append({"role": "user", "content": str(error)})
+        return None
+
     limit_reason = "step_limit"
     step = 0
     step_limit = max_steps
@@ -158,6 +188,8 @@ async def run_turn(
     session.state.pop("repair_only", None)
     try:
         while step < step_limit:
+            if session.context_valid and not session.context_valid(session):
+                return stale_context()
             if budget.expired():
                 return timed_out(step)
             if compact_context(session, registry):
@@ -236,17 +268,42 @@ async def run_turn(
                     "模型输出达到单次上限；请缩小问题范围或调整单次输出上限。",
                 )
             if not response.tool_calls:
+                if session.context_valid and not session.context_valid(session):
+                    return stale_context()
+                error = next(
+                    (
+                        err
+                        for check in session.text_validators
+                        if (err := check(session, response.text))
+                    ),
+                    None,
+                )
+                if error:
+                    if stopped := rejected_text(error):
+                        return stopped
+                    step += 1
+                    continue
                 clarified = _implicit_clarification(session, registry, response.text)
                 if clarified is not None:
+                    if session.text_accepted and not session.text_accepted(session):
+                        return stale_context()
                     session.messages.append(response.assistant_message())
                     return clarified
-                if session.state.get("active_reading_id") and not session.state.get("complete"):
+                if (
+                    session.state.get("active_reading_id")
+                    and not session.state.get("complete")
+                    and session.history_intent != "query"
+                ):
                     session.messages.append(response.assistant_message())
                     session.messages.append({"role": "user", "content": session.continue_prompt})
                     step += 1
                     continue
+                if session.text_accepted and not session.text_accepted(session):
+                    return stale_context()
                 session.messages.append(response.assistant_message())
                 return TurnOutcome(status="text", text=response.text)
+            if session.context_valid and not session.context_valid(session):
+                return stale_context()
             session.messages.append(response.assistant_message())
             terminal = None
             calls = response.tool_calls
@@ -350,6 +407,8 @@ async def run_turn(
                                 result.retry_key or result.error,
                                 arguments,
                             )
+                            if result.retry_key == "history":
+                                signature = (result.retry_key,)
                             count = failed_attempts.get(signature, 0) + 1
                             failed_attempts[signature] = count
                             if count >= REPEATED_FAILURE_LIMIT:

@@ -27,6 +27,11 @@ class DemoModel:
         def call(name, arguments):
             if name not in available:
                 return ModelResponse(text="离线演示缺少所需工具。")
+            if name == "submit_reading":
+                old = next((r["data"] for r in results if r["data"].get("snapshot")), None)
+                if old:
+                    first = old["snapshot"].splitlines()[0]
+                    arguments["summary"] = "上次" + first + "。这次" + arguments["summary"]
             return ModelResponse(
                 tool_calls=[ToolCall(id=uuid.uuid4().hex, name=name, arguments=arguments)]
             )
@@ -43,6 +48,22 @@ class DemoModel:
 
             packet = json.loads(question)
             return call("submit_review", rule_review(packet))
+        if "recall" in available and "start_reading" not in available:
+            located = next((r["data"] for r in results if r["ok"] and "items" in r["data"]), None)
+            if located is None:
+                return call("recall", {"query": question})
+            if located["status"] == "not_found":
+                return ModelResponse(text="没有找到匹配的历史记录。")
+            if located["status"] == "ambiguous":
+                return call("ask_user", {"question": "请选择要查看的记录。"})
+            snapshot = next(
+                (r["data"] for r in results if r["ok"] and "snapshot" in r["data"]), None
+            )
+            if not snapshot:
+                return call("peek_reading", {"reading_id": located["items"][0]["ref"]})
+            return ModelResponse(
+                text=snapshot["snapshot"] or f"当时的解读没有可展示的计算事实[{snapshot['ref']}]。"
+            )
         if re.search(r"第二张|第一张|第三张|第[123]张|这张牌|什么意思|刚才.*牌", question) or (
             "read_reading" in available and "start_reading" not in available
         ):
@@ -72,6 +93,7 @@ class DemoModel:
                     {"system": "tarot", "kind": "card", "key": card["meaning_key"]},
                 )
             output = dict(read["output_json"])
+            output.pop("memory_refs", None)
             output["summary"] = (
                 f"第{index + 1}张是【{card['name']}】{'逆位' if card['reversed'] else '正位'}，表示需要留意{meaning['keywords'][0]}。"
             )
@@ -80,16 +102,37 @@ class DemoModel:
             ]
             return call("submit_reading", output)
         start = next(
-            (
-                r
-                for r in results
-                if r["ok"] and "reading_id" in r["data"] and "cards" not in r["data"]
-            ),
+            (r for r in results if r["ok"] and "domain_rules" in r["data"]),
             None,
         )
         if not start:
+            # A pending comparison can resume before its first calculation.
+            # The old snapshot is not offered until that calculation completes.
+            for msg in messages:
+                if msg["role"] != "system" or not msg["content"].startswith("相关记忆"):
+                    continue
+                if match := re.search(
+                    r"继续本次对比，勿重新开局。已选牌阵=(\w+|-)", msg["content"].splitlines()[0]
+                ):
+                    start = {
+                        "data": {
+                            "history_status": "found",
+                            "requested_spread": None if match[1] == "-" else match[1],
+                        }
+                    }
+                elif "有多条可能的记录" in msg["content"].splitlines()[0]:
+                    return call("ask_user", {"question": "请选择记录。"})
+        if not start:
             return call("start_reading", {"question": question})
+        if start["data"].get("history_status") == "ambiguous":
+            return call("ask_user", {"question": "请选择记录。"})
         spread = self.choose_spread(question, start["data"].get("requested_spread"))
+        if start["data"].get("history_status") == "found" and any(
+            "cards" in r["data"] or "report" in r["data"] for r in results
+        ):
+            old = next((r["data"] for r in results if "snapshot" in r["data"]), None)
+            if not old:
+                return call("peek_reading", {"reading_id": "M1"})
         if "consult_specialist" in available:
             return self.orchestrate(question, spread, results, call)
         draw = next((r["data"] for r in results if r["ok"] and "cards" in r["data"]), None)

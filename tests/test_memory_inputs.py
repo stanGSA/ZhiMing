@@ -85,7 +85,7 @@ async def test_account_recent_notes_require_opt_in_and_are_replaceable(project):
     try:
         assert rid not in json.dumps(session.messages)
         runtime.refresh_memory(include_recent=True)
-        assert rid in session.messages[2]["content"]
+        assert rid not in session.messages[2]["content"]  # Locator only at start_reading.
         session.append_user("问牌", raw_input="问牌", memory_generation=1)
         runtime.refresh_memory(include_recent=False)
         assert rid not in json.dumps(session.messages)

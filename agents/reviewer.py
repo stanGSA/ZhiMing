@@ -133,6 +133,7 @@ def review_registry() -> Registry:
             idempotent=False,
             terminal=True,
             validator=validate_review,
+            trace_view=lambda args, data: ({}, {"verdict": data.get("review", {}).get("verdict")}),
         )
     )
     return registry
@@ -287,8 +288,8 @@ class ReviewerService:
             round=round_number,
             status=status,
             verdict=record["verdict"],
-            issues=record["issues"],
-            notes=record["notes"],
+            issue_count=len(record["issues"]),
+            note_count=len(record["notes"]),
             dropped_notes=record["dropped_notes"],
             latency_ms=record["latency_ms"],
             tokens=record["tokens"],

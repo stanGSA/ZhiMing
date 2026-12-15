@@ -74,6 +74,16 @@ class Session:
     birth_version_valid: Any = None
     pinned_reading_id: str | None = None
     output_validators: dict[str, Any] = field(default_factory=dict)
+    # Application hooks belong to the parent. Neither histories nor output hooks
+    # are copied into a specialist by spawn().
+    text_validators: list[Any] = field(default_factory=list, repr=False)
+    text_accepted: Any = field(default=None, repr=False)
+    tool_gate: Any = field(default=None, repr=False)
+    context_valid: Any = field(default=None, repr=False)
+    history: Any = field(default=None, repr=False)
+    history_system: str | None = None
+    history_intent: str = ""
+    history_pending: dict | None = field(default=None, repr=False)
     # Outer budget for the whole request; run_turn exposes its own as turn_budget.
     budget: Any = None
     turn_budget: Any = None

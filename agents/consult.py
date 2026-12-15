@@ -53,7 +53,7 @@ VISIBLE = ("system", "label", "status", "answer", "points", "missing", "confiden
 # and generic domain words such as “月亮” do not make a question historical.
 _RECALL = re.compile(
     r"上次|上回|那次|你说过|之前(?:说|提|聊|问|算|抽|解读)|"
-    r"历史(?:解读|记录)|长期记忆|画像与最近记录"
+    r"历史(?:解读|记录)|长期记忆|画像与最近记录|相关记忆|核心记忆|\bm\d+|peek_reading|recall"
 )
 _WEB_SUFFIX = re.compile(
     r"\n+(?:我选择的牌阵为：|我在出生信息表中填写的资料：|本次只追问历史解读 |咨询日期：|醒来时的感受：)"
@@ -96,6 +96,10 @@ def _check_question(args: ConsultInput, session) -> str | None:
     source = source.casefold()
     denied = "子问题包含额外的记忆或历史信息，请只转交本次用户问题"
     if any(match[0] not in source for match in _RECALL.finditer(proposed)):
+        return denied
+    if session.history and session.history.refs.items:
+        # History includes unstructured explanations. Even a paraphrase may reveal
+        # one. Forward only original user wording while private records are in view.
         return denied
     for key, value in session.core_facts:
         if args.system in KEYS[key].get("systems", ()):

@@ -39,6 +39,7 @@ from harness.session import Session
 from harness.trace import Tracer
 from knowledge.kb import KnowledgeBase
 from memory.claims import parse_claim
+from memory.recall import DISABLED, History, trace_history
 from memory.render import MEMORY_NOTE, core_note
 from memory.store import Store
 from memory.tools import MemoryTools
@@ -199,8 +200,22 @@ class Runtime:
             command = await self.memory_command(raw_input, memory_generation)
             if command is not None:
                 return command
-        if self.memory_tools and self.session.allow_history_recall:
-            self.refresh_memory(include_recent=memory_generation is not None)
+        pending = self.session.history_pending
+        if self.memory_tools:
+            self.refresh_memory(
+                include_recent=memory_generation is not None
+                and self.store.memory.enabled(self.session.user_id)
+            )
+        else:
+            self.session.history.clear(self.session)
+        self.session.history.begin(
+            self.session,
+            raw_input or message.split("\n我选择的牌阵为：")[0],
+            memory_generation,
+            pending,
+        )
+        if self.session.history_intent and not self.session.history.enabled(self.session):
+            return TurnOutcome(status="text", text=DISABLED)
         self.session.refresh_calendar(self.clock())
         # One budget per user request, shared by the orchestrator and every specialist. The
         # wall-clock deadline guards multi-agent fan-out only; single mode keeps week 1-3 limits.
@@ -240,12 +255,12 @@ class Runtime:
             )
 
     def refresh_memory(self, *, include_recent: bool) -> None:
-        """Refresh the existing calculation profile and any authorized reading summaries."""
+        """Refresh core preferences. Only a new reading may trigger automatic retrieval."""
         session = self.session
+        session.history.clear(session)
         session.allow_history_recall = include_recent
         if not include_recent:
             session.raw_inputs.clear()
-        recent = self.store.recent_readings(session.user_id) if include_recent else []
         facts = (
             self.store.memory.active_facts(session.user_id)
             if include_recent and self.memory_tools
@@ -259,10 +274,7 @@ class Runtime:
                 and str(message.get("content", "")).startswith(MEMORY_NOTE)
             )
         ]
-        if self.memory_tools:
-            note, session.core_facts = core_note(session.profile, recent, facts)
-        else:
-            note = memory_note(session.profile, recent)
+        note, session.core_facts = core_note(session.profile, [], facts)
         session.messages.insert(2, {"role": "system", "content": note})
 
     def forget(self, compact: bool = True) -> None:
@@ -271,6 +283,7 @@ class Runtime:
         if directory.is_relative_to(self.tracer.root.resolve()) and directory.exists():
             shutil.rmtree(directory)
         self.store.forget(self.session.user_id, compact=compact)
+        self.session.history.clear(self.session)
         self.session.profile = {"version": 0}
         self.session.messages = [{"role": "system", "content": self.system_prompt}]
         self.session.state.clear()
@@ -285,6 +298,7 @@ class Runtime:
         self.session.pinned_reading_id = None
 
     def close(self):
+        self.session.history.clear(self.session)
         self.session.raw_inputs.clear()
         self.kb.close()
         self.store.close()
@@ -298,13 +312,6 @@ class Runtime:
             close = getattr(model, "close", None)
             if close is not None:
                 await close()
-
-
-def memory_note(profile: dict, recent_readings: list[dict]) -> str:
-    """The system note that gives the model the profile and the latest readings."""
-    return MEMORY_NOTE + json.dumps(
-        {"profile": profile, "recent_readings": recent_readings}, ensure_ascii=False
-    )
 
 
 def build_model(
@@ -390,6 +397,11 @@ def create_runtime(
     kb = KnowledgeBase(root / config["kb"]["path"])
     store = Store(root / config["paths"]["app_db"])
     session = Session(user_id=user_id, default_seed=seed, profile=store.get_profile(user_id))
+    session.history = History(store, session)
+    session.text_validators.append(session.history.check_text)
+    session.text_accepted = session.history.accepted
+    session.context_valid = session.history.valid
+    session.tool_gate = session.history.gate
     system_prompt = MULTI_SYSTEM_PROMPT if mode == "multi" else SYSTEM_PROMPT
     session.messages.append({"role": "system", "content": system_prompt})
     clock = clock or (lambda: datetime.now(UTC))
@@ -427,6 +439,12 @@ def create_runtime(
         lookup = next(tool for tool in shared if tool.name == "lookup_meaning")
         specialists = build_specialists(plugins, lookup)
         tools.append(ConsultService(specialists, specialist_model, tracer, config["limits"]).tool())
+    if user_id.startswith("acct-"):
+        tools.extend(session.history.tools())
+        # A rejected call can repeat the recalled text in arbitrary arguments.
+        for tool in tools:
+            if tool.trace_view is None:
+                tool.trace_view = trace_history
     for tool in tools:
         registry.register(tool)
     install(registry)
@@ -452,7 +470,6 @@ def create_runtime(
         reviewer_model=reviewer_model if reviewing else None,
         clock=clock,
     )
-    # The web layer checks account consent before enabling automatic history injection.
-    # Guests and local CLI sessions keep the pre-existing recent-reading behavior.
+    # The web layer checks account consent. CLI and guests retain read_reading.
     runtime.refresh_memory(include_recent=not user_id.startswith("acct-"))
     return runtime

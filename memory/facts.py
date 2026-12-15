@@ -10,11 +10,13 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+from memory.retrieval import index_item, index_readings
 
 if TYPE_CHECKING:
     from memory.claims import Claim
@@ -73,6 +75,10 @@ class MemoryStore:
         CREATE INDEX IF NOT EXISTS episodes_user ON episodes(user_id,ended_at);
         CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
           item_id UNINDEXED, kind UNINDEXED, parent_id UNINDEXED, user_id UNINDEXED, tokens);
+        CREATE TABLE IF NOT EXISTS memory_usage(
+          user_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
+          use_count INTEGER NOT NULL, last_used_at TEXT NOT NULL,
+          PRIMARY KEY(user_id, kind, item_id));
         CREATE TABLE IF NOT EXISTS memory_events(
           event_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, fact_id TEXT, op TEXT NOT NULL,
           key TEXT NOT NULL, reason TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL);
@@ -115,7 +121,18 @@ class MemoryStore:
             self._accounts_ready = "memory_generation" in columns
         return self._accounts_ready
 
-    def _require_grant(self, user_id: str, generation: int) -> None:
+    def enabled(self, user_id: str) -> bool:
+        from memory.accounts import PRIVACY_VERSION
+
+        return self._has_accounts() and bool(
+            self.db.execute(
+                "SELECT 1 FROM accounts WHERE user_id=? AND memory_enabled=1 "
+                "AND memory_consent_version=?",
+                (user_id, PRIVACY_VERSION),
+            ).fetchone()
+        )
+
+    def require_grant(self, user_id: str, generation: int) -> None:
         from memory.accounts import PRIVACY_VERSION, StaleMemoryError
 
         if (
@@ -127,6 +144,55 @@ class MemoryStore:
             ).fetchone()
         ):
             raise StaleMemoryError("记忆授权已失效，请刷新后重试。")
+
+    def refresh_index(self, user_id: str) -> None:
+        """Caller holds the grant change / guest import transaction."""
+        self.db.execute("DELETE FROM memory_fts WHERE user_id=?", (user_id,))
+        if not self.enabled(user_id):
+            return
+        for fact in self.active_facts(user_id):
+            index_item(self.db, user_id, "fact", fact["fact_id"], fact["key"], fact["value"])
+        for row in self.db.execute(
+            "SELECT episode_id,digest FROM episodes WHERE user_id=?", (user_id,)
+        ):
+            index_item(self.db, user_id, "episode", row["episode_id"], row["digest"])
+        # AccountStore also runs standalone, before the first Store has opened.
+        if self.db.execute("PRAGMA table_info(readings)").fetchone():
+            index_readings(self.db, user_id)
+
+    def record_usage(self, user_id: str, items: Iterable[dict], generation: int) -> None:
+        """Count each source once per accepted answer, never on retrieval or review."""
+        from memory.accounts import StaleMemoryError
+
+        tables = {
+            "reading": ("readings", "reading_id"),
+            "response": ("reading_responses", "response_id"),
+            "episode": ("episodes", "episode_id"),
+        }
+        with self._write():
+            self.require_grant(user_id, generation)
+            now = _now().isoformat()
+            for kind, item_id in {(item["kind"], item["item_id"]) for item in items}:
+                if kind == "fact":
+                    updated = self.db.execute(
+                        "UPDATE memory_facts SET use_count=use_count+1,last_used_at=? "
+                        "WHERE user_id=? AND fact_id=? AND status='active' AND valid_to IS NULL "
+                        "AND (expires_at IS NULL OR expires_at>?)",
+                        (now, user_id, item_id, now),
+                    ).rowcount
+                elif kind in tables:
+                    table, identity = tables[kind]
+                    updated = self.db.execute(
+                        "INSERT INTO memory_usage(user_id,kind,item_id,use_count,last_used_at) "
+                        f"SELECT user_id,?,{identity},1,? FROM {table} WHERE user_id=? AND {identity}=? "
+                        "ON CONFLICT(user_id,kind,item_id) DO UPDATE SET "
+                        "use_count=use_count+1,last_used_at=excluded.last_used_at",
+                        (kind, now, user_id, item_id),
+                    ).rowcount
+                else:
+                    updated = 0
+                if not updated:
+                    raise StaleMemoryError("引用的记忆已失效，请重新查询。")
 
     def active_facts(self, user_id: str) -> list[dict]:
         """Read grant and facts in one snapshot, without acquiring a write lock."""
@@ -195,7 +261,7 @@ class MemoryStore:
         # neither a second copy of the evidence nor the original message id.
         event_id = _hash(json.dumps([user_id, key, source["message_id"]]))
         with self._write():
-            self._require_grant(user_id, generation)
+            self.require_grant(user_id, generation)
             previous = self.db.execute(
                 "SELECT fact_id FROM memory_events WHERE user_id=? AND event_id=?",
                 (user_id, event_id),
@@ -384,6 +450,7 @@ class MemoryStore:
                 pinned,
             ),
         )
+        index_item(self.db, user_id, "fact", identity, key, value)
         return op, reason, identity, 1
 
     def _tombstone(
@@ -407,7 +474,7 @@ class MemoryStore:
 
     def set_pinned(self, user_id: str, fact_id: str, pinned: bool, generation: int) -> bool:
         with self._write():
-            self._require_grant(user_id, generation)
+            self.require_grant(user_id, generation)
             fact = self.db.execute(
                 "SELECT key,pinned FROM memory_facts WHERE user_id=? AND fact_id=? "
                 "AND status='active' AND valid_to IS NULL AND (expires_at IS NULL OR expires_at>?)",
@@ -489,6 +556,7 @@ class MemoryStore:
             "memory_tombstones",
             "episodes",
             "memory_fts",
+            "memory_usage",
             "memory_events",
         ):
             self.db.execute(f"DELETE FROM {table} WHERE user_id=?", (user_id,))
@@ -568,6 +636,14 @@ class MemoryStore:
         ).fetchall()
         for episode in affected:
             self._prune_episode(user_id, episode)
+        self.db.execute(
+            "DELETE FROM memory_usage WHERE user_id=?1 AND ("
+            "(kind='reading' AND item_id IN (SELECT value FROM json_each(?2))) OR "
+            "(kind='response' AND item_id NOT IN "
+            "(SELECT response_id FROM reading_responses WHERE user_id=?1)) OR "
+            "(kind='episode' AND item_id NOT IN (SELECT episode_id FROM episodes WHERE user_id=?1)))",
+            (user_id, ids),
+        )
 
     def _prune_episode(self, user_id: str, episode: sqlite3.Row) -> None:
         identity = (user_id, episode["episode_id"])

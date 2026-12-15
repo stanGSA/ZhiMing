@@ -23,7 +23,7 @@ from pathlib import Path
 from memory.facts import MemoryStore
 
 # Bump when the privacy notice (web_static/privacy.html) changes in substance.
-PRIVACY_VERSION = "2026-12-15.2"
+PRIVACY_VERSION = "2026-12-15.3"
 SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 EMAIL_LOCAL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+")
 EMAIL_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
@@ -241,6 +241,9 @@ class AccountStore:
                 self.memory.clear(user_id)
             elif changed:
                 self.memory.invalidate(user_id)
+                # Index only after consent, including records created before
+                # this feature and while the account had recall switched off.
+                self.memory.refresh_index(user_id)
             return self.memory_settings(user_id)
 
     @contextmanager

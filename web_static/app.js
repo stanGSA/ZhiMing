@@ -358,6 +358,7 @@ async function refreshMemoryDefaults() {
     // form values to another session, or replay a command on the new grant.
     if (request !== memoryRefresh || state?.session_epoch !== epoch || next.session_epoch !== epoch) return;
     state.memory_generation = next.memory_generation;
+    state.history_pending = next.history_pending;
     if (PAGE === "tarot" && !busy) applySpreadPreference(next);
   } catch (error) {
     toast(error.message);
@@ -420,7 +421,7 @@ function memorySection(epoch) {
   feedback.setAttribute("role", "status");
   controls.append(
     status,
-    node("p", "", "仅保存你亲手输入、明确要求记住的内容。开启后，适用的记忆和最近三份解读摘要可用于新对话，也可能发送给所选模型。"),
+    node("p", "", "只按你明确的要求保存偏好和近况。开启后，系统会检索相关记忆、历次解读和追问，所选模型可能收到这些记录及计算结果。"),
     info, actions, command, feedback,
   );
 
@@ -997,7 +998,7 @@ function stageOf(label) {
   return "calc";
 }
 
-function showThinking() {
+function showThinking(historyOnly = false) {
   $("#thinking")?.remove();
   clearInterval(trackClock);
   const box = $("#messages");
@@ -1009,7 +1010,8 @@ function showThinking() {
   const now = node("div", "track-now");
   const clock = node("time", "track-clock", "0.0 s");
   clock.setAttribute("aria-hidden", "true");
-  now.append(node("i"), node("span", "", page.thinking || "正在观照你的问题……"), clock);
+  const label = historyOnly ? "正在查找历史记录……" : page.thinking || "正在观照你的问题……";
+  now.append(node("i"), node("span", "", label), clock);
   const track = node("ol", "track");
   TRACK_STAGES.forEach(([id, name, optional]) => {
     const step = node("li", "pending");
@@ -1088,12 +1090,17 @@ function authoredInput(input) {
   return !text || (suggestion && text.includes(suggestion)) ? null : text;
 }
 
-// Only possible commands need an extra request before form validation or a draw.
-// The prefix comes from the server's parser. It never authorizes a write.
+// Preflight possible commands and lookups before a feature adds a form, mood,
+// date or draw. The server repeats both decisions when the actual request arrives.
 async function routeInput(input, ordinary) {
   if (busy || !state) return;
   const rawInput = authoredInput(input);
-  if (!rawInput || !new RegExp(state.memory_command_prefix).test(rawInput))
+  const text = input.value.trim();
+  const pending = state.history_pending;
+  const command = rawInput && new RegExp(state.memory_command_prefix).test(rawInput);
+  const lookup = !followupReadingId && text
+    && (pending || new RegExp(state.history_hint, "i").test(text));
+  if (!command && !lookup)
     return ordinary(rawInput);
 
   const epoch = state.session_epoch;
@@ -1103,7 +1110,7 @@ async function routeInput(input, ordinary) {
   setBusy(true);
   try {
     result = await api("/api/memory/intent", {
-      epoch, method: "POST", body: JSON.stringify({ text: rawInput }),
+      epoch, method: "POST", body: JSON.stringify({ text }),
     });
   } catch (error) {
     toast(error.message);
@@ -1113,12 +1120,18 @@ async function routeInput(input, ordinary) {
   }
   // Never resubmit a draft against a grant or conversation that changed in flight.
   if (revision !== localStateEpoch || epoch !== state?.session_epoch
-    || generation !== state.memory_generation || rawInput !== authoredInput(input)) {
+    || generation !== state.memory_generation || pending !== state.history_pending
+    || text !== input.value.trim()
+    || rawInput !== authoredInput(input)) {
     toast("页面或记忆设置已变化，请核对后重新提交。");
     return;
   }
-  if (!result.is_command) return ordinary(rawInput);
-  return send({ message: rawInput, rawInput, input, extra: { memory_only: true } });
+  if (result.is_command && rawInput)
+    return send({ message: text, rawInput, input, extra: { memory_only: true } });
+  if (!followupReadingId && (result.history_intent === "query"
+    || (pending && !result.history_intent)))
+    return send({ message: text, rawInput, input, extra: { history_only: true } });
+  return ordinary(rawInput);
 }
 
 function draft(question) {
@@ -1144,7 +1157,7 @@ async function send({ message, rawInput = null, extra = {}, input = $("#message"
   if (!state.messages.some((item) => (item.system || "auto") === SYSTEM))
     $("#messages").replaceChildren();
   showMessage({ role: "user", text: message });
-  if (!extra.memory_only) showThinking();
+  if (!extra.memory_only) showThinking(extra.history_only);
   setBusy(true);
   const unsent = input.value;
   let handled = false;
@@ -1167,19 +1180,23 @@ async function send({ message, rawInput = null, extra = {}, input = $("#message"
     });
     const answer = next.messages.at(-1);
     const memory = answer?.status === "memory";
-    if (!memory && ["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
+    if (!memory && !extra.history_only && ["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
       && answer?.status !== "crisis_support")
       acceptBirthVersion(next.birth_version);
     suggestedInputs.delete(input);
     const fresh = answer?.status === "submit_reading";
-    applyState(next, false, memory, fresh);
+    applyState(next, false, memory || (extra.history_only && !fresh), fresh);
+    if (extra.history_only && input.id === "tarot-question" && !fresh) {
+      $("#messages").scrollIntoView({ behavior: "smooth", block: "center" });
+      handled = true;
+    }
     if (memory) {
       memoryChannel?.postMessage("changed");
       refreshMemoryPanel();
       if (input.id === "tarot-question") toast(answer.text);
     }
     // A page may take over what happens next (塔罗 turns the view to its face-down cards).
-    handled = fresh && Boolean(page.onAnswered?.());
+    if (fresh) handled = Boolean(page.onAnswered?.());
     if (fresh && !handled) {
       toast("解读已整理好。");
       // The reading spans the page below the dialogue window: bring it into view, and keep it
@@ -1195,8 +1212,8 @@ async function send({ message, rawInput = null, extra = {}, input = $("#message"
     fitComposer();
     setBusy(false);
     toast(error.message);
-    if (error.status === 409 && extra.memory_only) refreshMemoryDefaults();
-    if (!extra.memory_only) page.onSendFailed?.();
+    if (error.status === 409 && (extra.memory_only || extra.history_only)) refreshMemoryDefaults();
+    if (!extra.memory_only && !extra.history_only) page.onSendFailed?.();
     await handleBirthError(error);
   } finally {
     progress.close();
@@ -1213,6 +1230,9 @@ function initComposer() {
   });
   function submitQuestion(rawInput) {
     const text = $("#message").value.trim();
+    // A record selected from 足迹 already owns a snapshot. The current page's
+    // unfinished forms and deck have no bearing on a follow-up about it.
+    if (followupReadingId && text) return send({ message: text, rawInput });
     const composed = page.compose ? page.compose(text) : text ? { message: text } : null;
     if (!composed) return;
     if ($("#birth-form") && !validateBirth()) return;
@@ -3578,7 +3598,7 @@ function updateTarot() {
       ? "在这里回复知命，所选的牌会沿用"
       : drawnCards().length
         ? "就这组牌继续追问，比如：这张牌在提醒我什么？"
-        : "抽牌之后，可在这里就这组牌追问";
+        : "可直接查历史，比如「我上次抽到了什么牌？」";
 }
 
 function buildDeck() {

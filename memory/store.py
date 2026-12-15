@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from memory.facts import MemoryStore
+from memory.retrieval import index_readings
 
 
 class StaleBirthError(ValueError):
@@ -41,6 +42,7 @@ class Store:
           reading_id TEXT NOT NULL,user_id TEXT NOT NULL,session_id TEXT NOT NULL,
           question TEXT NOT NULL,output_json TEXT NOT NULL,created_at TEXT NOT NULL,
           FOREIGN KEY(reading_id) REFERENCES readings(reading_id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS responses_user ON reading_responses(user_id,reading_id);
         CREATE TABLE IF NOT EXISTS specialist_reports(reading_id TEXT NOT NULL,system TEXT NOT NULL,
           report_json TEXT NOT NULL,latency_ms REAL,tokens INTEGER,PRIMARY KEY(reading_id,system),
           FOREIGN KEY(reading_id) REFERENCES readings(reading_id) ON DELETE CASCADE);
@@ -194,6 +196,9 @@ class Store:
         reports: dict | None = None,
         merge: dict | None = None,
         reviews: list[dict] | None = None,
+        *,
+        memory_items: list[dict] | None = None,
+        memory_generation: int | None = None,
     ) -> None:
         state = session.state
         with self.db:
@@ -226,6 +231,12 @@ class Store:
                         ensure_ascii=False,
                     ),
                 ),
+            )
+            self._index_and_count(
+                session.user_id,
+                memory_items,
+                memory_generation,
+                reading_id=state["active_reading_id"],
             )
             # Reviews happen before the reading exists; they are written in the same
             # transaction so a released reading always carries its review history.
@@ -330,24 +341,57 @@ class Store:
             for row in rows
         ]
 
-    def save_response(self, session, output: dict) -> str:
+    def _index_and_count(
+        self,
+        user_id: str,
+        items: list[dict] | None,
+        generation: int | None,
+        *,
+        reading_id: str | None = None,
+        response_id: str | None = None,
+    ) -> None:
+        # The calling transaction has already acquired the write lock. A concurrent
+        # revocation or deletion cannot land between checking and saving references.
+        if items:
+            if generation is None:
+                from memory.accounts import StaleMemoryError
+
+                raise StaleMemoryError("引用缺少授权代次，请重新查询。")
+            self.memory.record_usage(user_id, items, generation)
+        elif generation is not None:
+            self.memory.require_grant(user_id, generation)
+        if self.memory.enabled(user_id):
+            index_readings(self.db, user_id, reading_id=reading_id, response_id=response_id)
+
+    def save_response(
+        self,
+        session,
+        output: dict,
+        *,
+        memory_items: list[dict] | None = None,
+        memory_generation: int | None = None,
+    ) -> str:
         import uuid
 
         response_id = uuid.uuid4().hex
-        if not self.get_reading(session.user_id, session.state["active_reading_id"]):
-            raise ValueError("记录不属于当前用户")
         with self.db:
-            self.db.execute(
-                "INSERT INTO reading_responses VALUES(?,?,?,?,?,?,?)",
+            inserted = self.db.execute(
+                "INSERT INTO reading_responses SELECT ?,reading_id,user_id,?,?,?,? "
+                "FROM readings WHERE reading_id=? AND user_id=?",
                 (
                     response_id,
-                    session.state["active_reading_id"],
-                    session.user_id,
                     session.id,
                     session.user_messages[-1],
                     json.dumps(output, ensure_ascii=False),
                     datetime.now(UTC).isoformat(),
+                    session.state["active_reading_id"],
+                    session.user_id,
                 ),
+            ).rowcount
+            if not inserted:
+                raise ValueError("记录不属于当前用户")
+            self._index_and_count(
+                session.user_id, memory_items, memory_generation, response_id=response_id
             )
         return response_id
 
@@ -664,6 +708,8 @@ class Store:
                     )
             for table in ("readings", "reading_responses", "charts", "bazi_charts"):
                 self.db.execute(f"UPDATE {table} SET user_id=? WHERE user_id=?", (target, source))
+            if moved:
+                self.memory.refresh_index(target)
             has_profile = self.db.execute(
                 "SELECT 1 FROM profiles WHERE user_id=?", (target,)
             ).fetchone()
