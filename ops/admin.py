@@ -10,6 +10,7 @@ State-changing requests pass the web app's Origin and client-header checks like 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import json
 import os
@@ -26,7 +27,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -41,6 +42,7 @@ from harness.metering import ConcurrencyGate
 from memory.accounts import AccountStore, username_key
 from memory.costs import SettingsError
 from memory.quota_requests import QuotaRequests
+from ops.replies import ReplyFeed
 
 STATIC = Path(__file__).resolve().parent.parent / "web_static"
 ACCOUNT_ID = re.compile(r"acct-[0-9a-f]{32}")
@@ -146,6 +148,7 @@ class AdminContext:
     stats: Callable[[], dict]
     configure_sessions: Callable[[str, int, SessionSettings | None], Awaitable[dict]]
     reclaim_sessions: Callable[[str, SessionReclaim], Awaitable[dict]]
+    replies: ReplyFeed
     probe: object = None
     afdian: object = None
 
@@ -339,6 +342,42 @@ def install(app: FastAPI, ctx: AdminContext) -> None:
     # A sync dependency would move the app's SQLite connection to a worker thread.
     async def require_admin(request: Request) -> str:
         return admin_of(request)
+
+    @app.get("/api/admin/replies")
+    async def reply_snapshot(request: Request):
+        admin_of(request)
+        return ctx.replies.snapshot(ctx.accounts())
+
+    @app.get("/api/admin/replies/stream")
+    async def reply_stream(request: Request):
+        admin_of(request)
+
+        async def events():
+            changed = None
+            while not await request.is_disconnected():
+                # The login may be revoked while a dashboard is open. Check
+                # before every snapshot and on each heartbeat, even when idle.
+                try:
+                    admin_of(request)
+                except HTTPException:
+                    yield "event: expired\ndata: {}\n\n"
+                    return
+                if changed is not ctx.replies.changed:
+                    changed = ctx.replies.changed
+                    snapshot = ctx.replies.snapshot(ctx.accounts())
+                    yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                else:
+                    yield "event: heartbeat\ndata: {}\n\n"
+                try:
+                    await asyncio.wait_for(changed.wait(), 15)
+                except TimeoutError:
+                    pass
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.put("/api/admin/session-pools")
     async def update_sessions(body: SessionSettings, admin: str = Depends(require_admin)):

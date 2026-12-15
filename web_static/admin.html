@@ -7,8 +7,8 @@
     <title>知命 · 管理台</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
-    <link rel="stylesheet" href="/static/theme-admin.css?v=20261216r1" />
-    <script src="/static/admin.js?v=20261216r1" defer></script>
+    <link rel="stylesheet" href="/static/theme-admin.css?v=20261216r2" />
+    <script src="/static/admin.js?v=20261216r2" defer></script>
   </head>
   <body data-page="admin">
     <header class="zm-header">
@@ -19,6 +19,7 @@
         </a>
         <nav class="zm-nav" aria-label="管理台分区">
           <a href="#status">状态</a>
+          <a href="#replies">实时回复</a>
           <a href="#capacity">会话容量</a>
           <a href="#checks">监控告警</a>
           <a href="#usage">用量</a>
@@ -48,6 +49,30 @@
       <section id="status" aria-labelledby="status-title">
         <h2 id="status-title" class="adm-visually-hidden">状态</h2>
         <div class="adm-tiles" id="tiles"></div>
+      </section>
+
+      <section id="replies" class="adm-section" aria-labelledby="replies-title">
+        <div class="adm-section-head">
+          <div class="adm-tile-head">
+            <h2 id="replies-title">实时回复</h2>
+            <span id="reply-connection" role="status">正在连接…</span>
+          </div>
+          <p class="adm-hint">按用户每次提问统计。网页确认显示后计为成功，已生成但没有网页回执的标为待确认。显示成功不代表用户已阅读。</p>
+        </div>
+        <div class="adm-reply-filters" id="reply-filters" role="group" aria-label="按回复状态筛选"></div>
+        <div class="adm-reply-search">
+          <label class="field"><span class="adm-visually-hidden">查找账号、访客或请求编号</span>
+            <input id="reply-query" type="search" placeholder="搜索账号、访客或请求编号" autocomplete="off" /></label>
+          <label class="field"><span class="adm-visually-hidden">回复模式</span>
+            <select id="reply-mode"><option value="">全部模式</option><option>真实模型</option><option>离线演示</option></select></label>
+        </div>
+        <div class="adm-reply-scroll">
+          <table class="adm-table adm-replies">
+            <thead><tr><th>提问时间</th><th>账号 / 访客</th><th>功能</th><th>回复状态</th><th>结果或原因</th><th>处理耗时</th><th>请求编号</th></tr></thead>
+            <tbody id="reply-rows"></tbody>
+          </table>
+        </div>
+        <p id="reply-meta" class="adm-hint"></p>
       </section>
 
       <section id="capacity" class="adm-section" aria-labelledby="capacity-title">

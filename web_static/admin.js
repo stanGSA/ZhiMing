@@ -122,6 +122,7 @@ async function call(path, options = {}) {
   } catch {
     // Not JSON (proxy or crash page); the status explains it.
   }
+  if (response.status === 404 && path === "/api/admin/replies") expireReplies();
   if (response.status === 404 && path.startsWith("/api/admin/overview")) {
     location.href = "/login?next=/admin";
   }
@@ -239,6 +240,166 @@ function renderTiles() {
     ),
   );
 }
+
+// ---------- live reply delivery ----------
+
+const REPLY_STATES = {
+  all: ["info", "全部"],
+  processing: ["info", "处理中"],
+  success: ["ok", "回复成功"],
+  generated: ["warning", "待确认"],
+  failed: ["critical", "回复失败"],
+};
+let replyFilter = "all";
+let replyFeed = null;
+let replyStream = null;
+let replyRetry = null;
+let replyWatchdog = null;
+let replyGeneration = 0;
+
+function replyConnection(level, label) {
+  $("#reply-connection").replaceChildren(badge(level, label));
+}
+
+function replyTime(row) {
+  const elapsed = row.elapsed_ms ?? Math.max(0, Date.now() - replyFeed.received +
+    (replyFeed.generated_at - row.started_at) * 1000);
+  return elapsed < 1000 ? `${Math.round(elapsed)} ms` : `${(elapsed / 1000).toFixed(1)} 秒`;
+}
+
+for (const [key, [, label]] of Object.entries(REPLY_STATES)) {
+  const button = node("button", "adm-reply-filter", label);
+  button.type = "button";
+  button.dataset.status = key;
+  button.append(node("strong", "", "—"));
+  button.addEventListener("click", () => {
+    replyFilter = key;
+    renderReplies();
+  });
+  $("#reply-filters").append(button);
+}
+
+function renderReplies() {
+  if (!replyFeed) return;
+  const query = $("#reply-query").value.trim().toLowerCase();
+  const mode = $("#reply-mode").value;
+  const rows = replyFeed.rows.filter((r) => (!mode || r.mode === mode)
+    && (!query || r.who.toLowerCase().includes(query) || r.id.includes(query)));
+  for (const button of $("#reply-filters").children) {
+    const key = button.dataset.status;
+    button.setAttribute("aria-pressed", String(key === replyFilter));
+    button.lastElementChild.textContent = key === "all" ? rows.length : rows.filter((r) => r.status === key).length;
+  }
+  const body = $("#reply-rows");
+  const visible = rows.filter((row) => replyFilter === "all" || row.status === replyFilter);
+  const fragment = document.createDocumentFragment();
+  for (const row of visible) {
+    const tr = node("tr");
+    const [level, status] = REPLY_STATES[row.status];
+    const stamp = when(row.started_at).split(" ");
+    const time = node("td", "adm-num", stamp.pop());
+    time.append(node("small", "", stamp.join(" ")));
+    const feature = node("td", "", row.feature);
+    feature.append(node("small", "", row.mode));
+    const result = node("td");
+    result.append(badge(level, status));
+    const detail = node("td", "", row.detail);
+    if (row.status === "generated") detail.append(node("small", "", "已生成，未收到显示回执"));
+    if (row.status === "failed" && row.display === "shown") detail.append(node("small", "", "错误提示已显示"));
+    if (row.http_status >= 400) detail.append(node("small", "", `HTTP ${row.http_status}`));
+    const elapsed = node("td", "adm-num", replyTime(row));
+    if (row.status === "processing") elapsed.dataset.running = row.id;
+    tr.append(time, node("td", "adm-reply-who", row.who), feature, result, detail, elapsed,
+      node("td", "adm-reply-id", row.id));
+    fragment.append(tr);
+  }
+  if (!visible.length) {
+    const cell = node("td", "adm-empty", replyFeed.rows.length ? "没有符合筛选条件的提问。" : "本次服务启动后暂无提问。");
+    cell.colSpan = 7;
+    const tr = node("tr");
+    tr.append(cell);
+    fragment.append(tr);
+  }
+  body.replaceChildren(fragment);
+  $("#reply-meta").textContent = `显示 ${visible.length} 条 · 保留处理中及最近 ${replyFeed.limit} 条已结束的提问，服务重启后清空 · 北京时间`;
+}
+
+function updateReplies(snapshot) {
+  replyFeed = { ...snapshot, received: Date.now() };
+  renderReplies();
+}
+
+function stopReplies() {
+  replyGeneration++;
+  clearTimeout(replyRetry);
+  clearTimeout(replyWatchdog);
+  replyStream?.close();
+  replyStream = null;
+}
+
+function expireReplies() {
+  stopReplies();
+  replyFeed = null;
+  $("#reply-rows").replaceChildren();
+  location.replace("/login?next=/admin");
+}
+
+async function fallbackReplies() {
+  stopReplies();
+  const generation = replyGeneration;
+  replyConnection("warning", "正在重连");
+  try {
+    const snapshot = await call("/api/admin/replies");
+    if (generation !== replyGeneration) return;
+    updateReplies(snapshot);
+    replyConnection("warning", "重连中 · 已刷新");
+  } catch {
+    if (generation === replyGeneration) replyConnection("critical", "连接中断 · 数据可能过期");
+  }
+  if (generation === replyGeneration) replyRetry = setTimeout(connectReplies, 3000);
+}
+
+function connectReplies() {
+  stopReplies();
+  if (document.hidden) return;
+  replyConnection("info", "正在连接");
+  if (!window.EventSource) return fallbackReplies();
+  const stream = new EventSource("/api/admin/replies/stream");
+  replyStream = stream;
+  function watch() {
+    clearTimeout(replyWatchdog);
+    replyWatchdog = setTimeout(fallbackReplies, 35000);
+  }
+  watch();
+  stream.onmessage = (event) => {
+    if (replyStream !== stream) return;
+    watch();
+    updateReplies(JSON.parse(event.data));
+    replyConnection("ok", "实时连接");
+  };
+  stream.addEventListener("heartbeat", watch);
+  stream.addEventListener("expired", expireReplies);
+  stream.onerror = () => {
+    if (replyStream === stream) fallbackReplies();
+  };
+}
+
+$("#reply-query").addEventListener("input", renderReplies);
+$("#reply-mode").addEventListener("change", renderReplies);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopReplies();
+  else connectReplies();
+});
+window.addEventListener("pagehide", stopReplies);
+window.addEventListener("pageshow", (event) => { if (event.persisted) connectReplies(); });
+setInterval(() => {
+  if (!replyFeed || document.hidden) return;
+  for (const cell of $("#reply-rows").querySelectorAll("[data-running]")) {
+    const row = replyFeed.rows.find((r) => r.id === cell.dataset.running);
+    if (row) cell.textContent = replyTime(row);
+  }
+}, 1000);
+connectReplies();
 
 // ---------- session capacity ----------
 
@@ -1204,6 +1365,7 @@ function schedule() {
 }
 
 $("#refresh").addEventListener("click", () => {
+  connectReplies();
   load();
   loadAccounts().catch((error) => showError(error.message));
   loadAfdianOrders().catch((error) => showError(error.message));

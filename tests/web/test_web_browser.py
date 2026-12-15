@@ -74,6 +74,67 @@ def chromium():
         chromium.close()
 
 
+def test_admin_live_replies(project, chromium, tmp_path):
+    with closing(AccountStore(project / "data/app.db")) as store:
+        uid = store.create("ops@example.com", "unused")["user_id"]
+        token = store.open_session(uid, time.time(), time.time() + 3600)
+    with serve(project, admin_ids=[uid]) as (base, _):
+        admin = chromium.new_page(viewport={"width": 1280, "height": 900}, color_scheme="dark")
+        admin.context.add_cookies([{"url": base, "name": COOKIE, "value": token}])
+        errors = []
+        admin.on("pageerror", lambda err: errors.append(str(err)))
+        admin.route("**/api/admin/replies/stream", lambda route: route.abort(), times=1)
+        admin.goto(f"{base}/admin#replies")
+        expect(admin.locator("#reply-connection")).to_contain_text("重连中 · 已刷新")
+        expect(admin.locator("#reply-connection")).to_contain_text("实时连接", timeout=8000)
+        rows = admin.locator("#reply-rows")
+        guest, _ = open_tarot(chromium, base)
+        try:
+            with guest.expect_response("**/api/chat/receipt") as receipt:
+                answered(guest, lambda: draw(guest, "我的私密问题", 4, 34, 62))
+            assert receipt.value.ok
+            expect(rows).to_contain_text("回复成功")
+            expect(rows).not_to_contain_text("我的私密问题")
+            # Simulate a page that lost its receipt. The reply still renders,
+            # and the dashboard must not assume that it reached the browser.
+            guest.route("**/api/chat/receipt", lambda route: route.abort())
+            answered(guest, lambda: reply(guest, "请继续解释第一张牌"))
+            expect(rows).to_contain_text("待确认")
+            expect(guest.locator(".msg-assistant.msg-error")).to_have_count(0)
+            guest.unroute("**/api/chat/receipt")
+            guest.goto(f"{base}/dream?provider=demo")
+            expect(guest.locator("#connection")).to_have_text("离线演示")
+            guest.fill("#message", "梦到在山上看日出")
+            answered(guest, lambda: guest.click("#send"))
+            expect(rows).to_contain_text("回复失败")
+            expect(rows).to_contain_text("错误提示已显示")
+            expect(rows.locator("tr")).to_have_count(3)
+            admin.locator("#replies").screenshot(path=tmp_path / "live-replies-desktop.png")
+            admin.set_viewport_size({"width": 375, "height": 850})
+            assert admin.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            admin.locator("#replies").screenshot(path=tmp_path / "live-replies-mobile.png")
+            admin.locator("#reply-filters [data-status=failed]").click()
+            expect(rows.locator("tr")).to_have_count(1)
+            expect(rows).to_contain_text("离线演示不支持")
+            admin.locator("#reply-query").fill("does-not-exist")
+            expect(rows).to_contain_text("没有符合筛选条件")
+            admin.locator("#reply-query").fill("")
+            admin.locator("#reply-mode").select_option("真实模型")
+            expect(rows).to_contain_text("没有符合筛选条件")
+            with closing(AccountStore(project / "data/app.db")) as store:
+                store.revoke(token)
+            guest.request.post(
+                f"{base}/api/chat",
+                data={"message": "hi", "system": "dream"},
+                headers={"X-Zhiming-Client": "web"},
+            )
+            admin.wait_for_url("**/login?next=/admin", timeout=5000)
+            assert not errors
+        finally:
+            guest.close()
+            admin.close()
+
+
 def test_admin_session_capacity(project, chromium, monkeypatch):
     import web
 
@@ -656,6 +717,8 @@ def test_an_expired_login_says_so_and_offers_to_sign_in_again(site, chromium):
     expect(page.locator("#account-button")).to_have_text("登录")
     register_from_entrance(page, base, "expired@example.com")
     page.goto(f"{base}/ask")
+    # Navigation finishes before this page's asynchronous session restore.
+    expect(page.locator("#account-button")).to_have_text("expired@example.com")
     page.click("#account-button")
     expect(page.locator("#account-dialog h2")).to_have_text("expired@example.com")
     page.keyboard.press("Escape")

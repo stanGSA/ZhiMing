@@ -80,6 +80,7 @@ from memory.store import Store
 from ops.admin import SESSION_CAPACITY, AdminContext, SessionSettings, parse_admin_ids
 from ops.admin import install as install_admin
 from ops.probe import ProbeService
+from ops.replies import ReplyFeed
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
 from plugins.bazi.calculator import GAN, GAN_WX, WX, compute_bazi, ten_god
 from plugins.direct import birth_inputs
@@ -286,6 +287,13 @@ class BirthInfo(BaseModel):
 
 
 SystemName = Literal["auto", "bazi", "astro", "tarot", "name", "dream", "daily"]
+
+
+class ReplyReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=r"^[0-9a-f]{12}$")
+    receipt: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
+    result: Literal["shown", "stale", "render_error"]
 
 
 class ChatInput(BaseModel):
@@ -803,6 +811,7 @@ def create_web_app(
     refusals = {"guest": 0, "account": 0}
     last_refused_at = {"guest": None, "account": None}
     cleanup_lock = asyncio.Lock()
+    replies = ReplyFeed()
     config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
     limiter = AttemptLimiter()
     # Changes on every start: a page that sees a new value knows earlier revisions are gone.
@@ -1191,7 +1200,16 @@ def create_web_app(
             signature = hmac.new(secret, identity.encode(), hashlib.sha256).hexdigest()
             device = identity + "." + signature
         request.state.device = identity
-        response = await respond(request, call_next)
+        response = None
+        try:
+            response = await respond(request, call_next)
+        finally:
+            # Close even a cancelled turn. Serialization and HTTP errors take
+            # precedence over an outcome produced inside the chat handler.
+            if row := getattr(request.state, "reply", None):
+                replies.finish(row, response.status_code if response is not None else 0)
+                if row.receipt:
+                    response.headers["X-Zhiming-Reply"] = row.receipt
         if fresh_device and not is_webhook:
             response.set_cookie(
                 DEVICE_COOKIE,
@@ -1238,6 +1256,11 @@ def create_web_app(
                 return problem(403, "client_rejected", "请求来源无效，请从知命页面操作。")
         key = request.cookies.get(COOKIE, "")
         await purge_safely(key)
+        if request.method == "POST" and request.url.path == "/api/chat":
+            # Include validation errors and failures before a runtime can load.
+            # The lookup does not allocate a slot or renew an idle runtime.
+            uid = accounts().session_user(key, time.time()) if key and len(key) <= 128 else None
+            request.state.reply = replies.begin(request.state.request_id, uid, key)
         try:
             response = await call_next(request)
         except Exception:
@@ -1287,6 +1310,8 @@ def create_web_app(
             if not path.startswith(("/api/", "/static/")):
                 return FileResponse(STATIC / "notfound.html", status_code=404)
         detail = exc.detail if isinstance(exc.detail, dict) else {}
+        if detail.get("code") and (row := getattr(request.state, "reply", None)):
+            row.outcome(detail["code"])
         if detail:
             message = detail.get("message", "")
         elif isinstance(exc.detail, str) and exc.detail != HTTPStatus(exc.status_code).phrase:
@@ -1910,9 +1935,21 @@ def create_web_app(
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
+    @app.post("/api/chat/receipt")
+    async def acknowledge_reply(body: ReplyReceipt, request: Request):
+        if not replies.acknowledge(
+            body.request_id, body.receipt, request.cookies.get(COOKIE, ""), body.result
+        ):
+            raise HTTPException(404)
+        return {"ok": True}
+
     @app.post("/api/chat")
     async def chat(body: ChatInput, request: Request):
+        row = request.state.reply
+        row.feature = SYSTEM_LABELS.get(body.system, "问道")
         session = get_session(request, body.system)
+        row.mode = "离线演示" if session.provider == "demo" else "真实模型"
+        replies.publish()
         epoch = request.headers.get("x-zhiming-session-epoch")
         if epoch and epoch != session.runtime.session.id:
             raise HTTPException(
@@ -1960,6 +1997,7 @@ def create_web_app(
                 safety = await session.runtime.safety_response(body.message, safety_profile)
                 shared_safety(session)
                 if safety is not None:
+                    row.outcome(safety.status)
                     session.messages.extend(
                         [
                             {"role": "user", "text": body.message, "system": body.system},
@@ -2088,6 +2126,7 @@ def create_web_app(
                     or (saved_target and body.system in ("bazi", "astro"))
                 ):
                     # The offline demo only draws tarot; never answer a dream or name with cards.
+                    row.outcome("demo_unsupported")
                     session.messages.append(
                         {
                             "role": "assistant",
@@ -2133,6 +2172,7 @@ def create_web_app(
                             + "。"
                         )
                     answer += "\n当前为离线排盘，未调用模型解读；深度咨询可切换真实模型。"
+                    row.outcome("chart_only")
                     session.messages.append(
                         {
                             "role": "assistant",
@@ -2195,6 +2235,12 @@ def create_web_app(
                             "historical": bool(saved_target),
                         }
                         session.birth_stale = False
+                # Only this turn's outcome counts. A previous reading may still
+                # be visible after an error or an empty model response.
+                if outcome and outcome.text.strip():
+                    row.outcome(outcome.status, (outcome.data.get("failure") or {}).get("reason"))
+                else:
+                    row.outcome("error" if outcome is None else "empty")
                 session.messages.append(
                     {
                         "role": "assistant",
@@ -3273,6 +3319,7 @@ def create_web_app(
             drop_logins=drop_logins,
             configure_sessions=configure_sessions,
             reclaim_sessions=reclaim_sessions,
+            replies=replies,
             gate=gate,
             probe=probe,
             afdian=afdian,

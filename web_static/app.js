@@ -191,6 +191,12 @@ async function api(path, options = {}) {
     throw error;
   }
   if (data === null) throw new Error("服务返回的内容无法读取，请刷新页面后重试。");
+  if (scoped.pathname === "/api/chat" && response.headers.has("X-Zhiming-Reply")) {
+    data.replyReceipt = {
+      request_id: response.headers.get("X-Request-ID"),
+      receipt: response.headers.get("X-Zhiming-Reply"),
+    };
+  }
   return data;
 }
 
@@ -1054,6 +1060,17 @@ function fitComposer() {
   box.style.height = `${box.scrollHeight}px`;
 }
 
+function confirmReply(receipt, result) {
+  if (!receipt) return;
+  // A lost receipt leaves delivery unconfirmed. Never retry the question or
+  // turn a successful answer into a user-visible error because of telemetry.
+  api("/api/chat/receipt", {
+    method: "POST",
+    keepalive: true,
+    body: JSON.stringify({ ...receipt, result }),
+  }).catch(() => {});
+}
+
 async function send({ message, extra = {} }, birth) {
   ++localStateEpoch;
   clearTimeout(refreshTimer);
@@ -1073,6 +1090,7 @@ async function send({ message, extra = {} }, birth) {
     if (typeof label === "string") advanceTrack(label);
   };
   progress.addEventListener("done", () => progress.close());
+  let receipt;
   try {
     const next = await api("/api/chat", {
       method: "POST",
@@ -1083,12 +1101,18 @@ async function send({ message, extra = {} }, birth) {
       body: JSON.stringify({ message, system: SYSTEM, birth, ...extra,
         ...(followupReadingId ? { reading_id: followupReadingId } : {}) }),
     });
+    receipt = next.replyReceipt;
+    delete next.replyReceipt;
     if (["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
       && next.messages.at(-1)?.status !== "crisis_support")
       acceptBirthVersion(next.birth_version);
     const lastMsg = next.messages.at(-1);
     const fresh = lastMsg?.status === "submit_reading";
     applyState(next, false, false, fresh);
+    const rendered = $("#messages .msg-assistant:last-child .msg-text");
+    const shown = lastMsg?.role === "assistant" && rendered && rendered.textContent === lastMsg.text;
+    confirmReply(receipt, state !== next ? "stale" : shown ? "shown" : "render_error");
+    receipt = null;
     if (lastMsg?.status === "quota_exhausted" && lastMsg?.failure?.reason === "free_quota_exhausted") {
       notifyQuotaExhausted();
     }
@@ -1102,6 +1126,7 @@ async function send({ message, extra = {} }, birth) {
       $("#reading")?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   } catch (error) {
+    confirmReply(receipt, "render_error");
     $("#thinking")?.remove();
     clearInterval(trackClock);
     const isQuotaExhausted = error.code === "free_quota_exhausted";
