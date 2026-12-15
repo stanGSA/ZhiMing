@@ -117,6 +117,7 @@ def chat(
             if text == "/new":
                 runtime.session.state.clear()
                 runtime.session.cache.clear()
+                runtime.session.raw_inputs.clear()
                 console.print("下一条问题将开始新占卜。", markup=False)
                 continue
             if text == "/redraw":

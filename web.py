@@ -32,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app import MEMORY_NOTE, ROOT, Runtime, create_runtime, memory_note
+from app import ROOT, Runtime, create_runtime
 from common.birth_sampling import (
     TimePeriod,
     is_valid_clock_minute,
@@ -50,8 +50,10 @@ from harness.failures import failure
 from harness.progress import progress_label
 from harness.trace import Tracer
 from memory.accounts import (
+    PRIVACY_VERSION,
     AccountError,
     AccountStore,
+    StaleMemoryError,
     check_email,
     check_password,
     dummy_verify,
@@ -234,6 +236,8 @@ SystemName = Literal["auto", "bazi", "astro", "tarot", "name", "dream", "daily"]
 class ChatInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=4000)
+    # The browser can send a composed prompt with no user-authored part at all.
+    raw_input: str | None = Field(default=None, max_length=4000)
     system: SystemName = "auto"
     reading_id: str | None = Field(default=None, min_length=1, max_length=80)
     birth: BirthInfo = Field(default_factory=BirthInfo)
@@ -248,6 +252,29 @@ class ChatInput(BaseModel):
         if not value.strip():
             raise ValueError("请先写下你的问题")
         return value.strip()
+
+    @model_validator(mode="after")
+    def check_raw_input(self):
+        if "raw_input" not in self.model_fields_set:
+            # Legacy clients sent a single field. Keep ordinary questions compatible,
+            # but never infer authorship on pages that can synthesize a prompt.
+            if self.system not in ("name", "dream", "daily"):
+                self.raw_input = self.message
+            return self
+        self.raw_input = (self.raw_input or "").strip() or None
+        if self.raw_input is None or self.raw_input == self.message:
+            return self
+        # Only a complete question, never a substring that drops context such as "不要".
+        if self.system == "name":
+            header, _, question = self.message.partition("\n")
+            if header.startswith("我的姓名是“") and self.raw_input == question:
+                return self
+        if self.system in ("dream", "daily"):
+            question, _, suffix = self.message.rpartition("\n")
+            label = "醒来时的感受：" if self.system == "dream" else "咨询日期："
+            if suffix.startswith(label) and self.raw_input == question:
+                return self
+        raise ValueError("原始输入与本次提问不一致")
 
     @model_validator(mode="after")
     def picks_fit_spread(self):
@@ -314,6 +341,14 @@ class Credentials(BaseModel):
 
 class Registration(Credentials):
     accept_privacy: bool = False
+
+
+class MemorySettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+    expected_generation: int = Field(ge=0)
+    consent_version: str | None = Field(default=None, max_length=32)
+    clear: bool = False
 
 
 class PasswordChange(BaseModel):
@@ -445,11 +480,13 @@ EXPORT_SCOPE = {
         "邮箱、注册时间、同意的隐私说明版本与同意时间",
         "生辰档案、画像及其修改记录（含当时的原话依据）",
         "全部解读：问题、正文、牌面、计算结果、信号、跨体系合并表、专家报告、审校意见与历次追问",
+        "长期记忆授权状态、记忆条目（含历史版本与证据）和会话摘要",
     ],
     "excluded": [
         "排盘与每日运势缓存：可由生辰档案重新计算",
         "运行日志（trace）：诊断用的工具调用记录，可向部署者申请获取；清除记录或注销账号时删除",
         "密码散列与登录凭证",
+        "记忆检索索引、撤回标记、内部任务及其临时输入",
     ],
 }
 
@@ -997,12 +1034,16 @@ def create_web_app(
     def effective_provider(provider: str) -> Literal["configured", "demo"]:
         return "demo" if (demo_only or provider == "demo") else "configured"
 
-    def build(user_id, provider):
+    def build(user_id, provider, *, signed_in=False):
         chosen = effective_provider(provider)
         try:
-            return runtime_factory(
+            include_recent = not signed_in or accounts().memory_settings(user_id)["enabled"]
+            runtime = runtime_factory(
                 root=root, user_id=user_id, provider="demo" if chosen == "demo" else None
             )
+            if runtime.session.allow_history_recall != include_recent:
+                runtime.refresh_memory(include_recent=include_recent)
+            return runtime
         except Exception as exc:
             logger.exception("Could not start browser runtime")
             raise HTTPException(503, "服务暂时无法启动，请检查本地模型配置与知识库。") from exc
@@ -1023,7 +1064,11 @@ def create_web_app(
         if system not in root_session.contexts:
             context = BrowserSession(
                 root_session.user_id,
-                build(root_session.user_id, root_session.provider),
+                build(
+                    root_session.user_id,
+                    root_session.provider,
+                    signed_in=root_session.account is not None,
+                ),
                 root_session.provider,
                 system=system,
                 owner=root_session,
@@ -1046,7 +1091,7 @@ def create_web_app(
             if len(live_roots()) >= 64:
                 raise HTTPException(503, {"code": "busy", "message": "当前会话过多，请稍后再试。"})
             chosen = effective_provider(provider)
-            session = BrowserSession(user_id, build(user_id, chosen), chosen)
+            session = BrowserSession(user_id, build(user_id, chosen, signed_in=True), chosen)
             session.account = public_account(account)
             attach_progress(session)
             restore_birth(session)
@@ -1155,7 +1200,7 @@ def create_web_app(
                 result.append(item)
         return result
 
-    def get_session(request: Request, system: str | None = None):
+    def get_session(request: Request, system: str | None = None, *, require_epoch: bool = False):
         session = resolve(request.cookies.get(COOKIE, ""))
         if session is None:
             raise HTTPException(
@@ -1163,6 +1208,19 @@ def create_web_app(
                 {
                     "code": "session_expired",
                     "message": "会话已过期。访客请刷新页面重新开始；账号用户请重新登录，云端记录不受影响。",
+                },
+            )
+        # Tabs share a cookie. Compare the page that initiated the action with this
+        # cookie's live family before reading data or creating another feature context.
+        epoch = request.headers.get("x-zhiming-session-epoch")
+        if (require_epoch or epoch is not None) and all(
+            ctx.runtime.session.id != epoch for ctx in family(session)
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_changed",
+                    "message": "账号或对话已切换，操作已取消。请刷新页面后重试。",
                 },
             )
         touch(session)
@@ -1725,9 +1783,18 @@ def create_web_app(
                     return {**state(session), "busy": False}
                 # Set on every request, so a choice never carries over to a later question.
                 session.runtime.session.choose_picks(tuple(body.picks) if body.picks else None)
+                settings = accounts().memory_settings(owner.user_id) if owner.account else None
                 try:
                     outcome = await asyncio.wait_for(
-                        session.runtime.turn(message, safety_checked=True), timeout=360
+                        session.runtime.turn(
+                            message,
+                            safety_checked=True,
+                            raw_input=body.raw_input,
+                            memory_generation=(
+                                settings["generation"] if settings and settings["enabled"] else None
+                            ),
+                        ),
+                        timeout=360,
                     )
                     session.last_birth = evidence
                 except TimeoutError:
@@ -1807,7 +1874,9 @@ def create_web_app(
     async def restart(session, provider):
         """Start this feature's conversation afresh; the caller holds its lock."""
         chosen = effective_provider(provider)
-        replacement = build(session.user_id, chosen)
+        replacement = build(
+            session.user_id, chosen, signed_in=(session.owner or session).account is not None
+        )
         replacement.session.safety_pending = session.runtime.session.safety_pending
         await close(session)
         session.runtime = replacement
@@ -1845,10 +1914,8 @@ def create_web_app(
 
     @app.delete("/api/session")
     async def forget(request: Request):
-        session = get_session(request)
-        for context in family(session):
-            available(context)
-        async with session.lock:
+        session = get_session(request, require_epoch=True)
+        async with every_lock(session):
             try:
                 session.runtime.forget(compact=False)
             except OSError as exc:
@@ -1865,10 +1932,14 @@ def create_web_app(
                     context.runtime.session.state.clear()
                     context.runtime.session.cache.clear()
                     context.runtime.session.user_messages.clear()
+                    context.runtime.session.raw_inputs.clear()
                 context.runtime.session.birth_binding = None
                 context.runtime.session.pinned_reading_id = None
                 context.runtime.session.birth_context = None
                 context.runtime.session.birth_version_valid = None
+                context.runtime.session.allow_history_recall = (
+                    session.owner or session
+                ).account is None
                 context.bound_birth = None
                 context.birth_stale = False
                 context.messages.clear()
@@ -1907,7 +1978,7 @@ def create_web_app(
 
     @app.delete("/api/readings/{reading_id}")
     async def delete_reading(reading_id: str, request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         async with every_lock(session):
             if not session.runtime.store.delete_reading(session.user_id, reading_id):
                 raise HTTPException(404, "找不到这份解读，可能已被删除。")
@@ -1917,7 +1988,7 @@ def create_web_app(
 
     @app.delete("/api/readings")
     async def delete_all_readings(request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         async with every_lock(session):
             deleted = session.runtime.store.delete_readings(session.user_id)
             detach_readings(session, set(deleted))
@@ -1958,6 +2029,7 @@ def create_web_app(
         target.state.clear()
         target.cache.clear()
         target.user_messages.clear()
+        target.raw_inputs.clear()
         target.pending_picks = None
         target.pinned_reading_id = None
         target.birth_binding = None
@@ -1972,13 +2044,9 @@ def create_web_app(
         context.birth_stale = False
 
     def refresh_memory(context):
-        target = context.runtime.session
-        recent = context.runtime.store.recent_readings(context.user_id)
-        for message in target.messages:
-            if message["role"] == "system" and str(message.get("content", "")).startswith(
-                MEMORY_NOTE
-            ):
-                message["content"] = memory_note(target.profile, recent)
+        owner = context.owner or context
+        enabled = owner.account is None or accounts().memory_settings(owner.user_id)["enabled"]
+        context.runtime.refresh_memory(include_recent=enabled)
 
     def scrub_traces(user_id, reading_ids):
         """Best effort: drop trace records tagged with deleted readings."""
@@ -2010,13 +2078,15 @@ def create_web_app(
 
     @app.get("/api/export")
     async def export_records(request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         owner = session.owner or session
         account = accounts().get(owner.user_id) if owner.account else None
         exported = sanitize_export_for_client(
             session.runtime.store.export_user(session.user_id),
             owner.resolved_birth,
         )
+        if account:
+            exported["memory"]["settings"] = accounts().memory_settings(owner.user_id)
         payload = {
             "format": "zhiming-export",
             "format_version": 2,
@@ -2056,6 +2126,71 @@ def create_web_app(
         if owner.account is None:
             raise HTTPException(403, {"code": "account_required", "message": "请先登录账号。"})
         return owner
+
+    # ---------- Long-term memory management (independent of the reading archive) ----------
+
+    def memory_owner(request: Request):
+        return require_account(get_session(request, "auto"))
+
+    def memory_view(owner):
+        return {
+            "privacy_version": PRIVACY_VERSION,
+            "settings": accounts().memory_settings(owner.user_id),
+            **owner.runtime.store.memory_data(owner.user_id),
+        }
+
+    def invalidate_memory_inputs(owner):
+        # Called under every_lock. A new grant must never pick up evidence from an
+        # earlier grant, even in another feature or another tab on the same account.
+        for context in family(owner):
+            context.runtime.session.raw_inputs.clear()
+            refresh_memory(context)
+
+    @app.get("/api/memory")
+    async def view_memory(request: Request):
+        return memory_view(memory_owner(request))
+
+    @app.put("/api/memory/settings")
+    async def change_memory(body: MemorySettingsInput, request: Request):
+        owner = memory_owner(request)
+        if body.enabled and body.clear:
+            raise HTTPException(422, "清空长期记忆时必须同时关闭开关。")
+        if body.enabled and body.consent_version != PRIVACY_VERSION:
+            raise HTTPException(
+                422,
+                {
+                    "code": "memory_consent_required",
+                    "message": "请先阅读并同意当前版本的长期记忆说明。",
+                },
+            )
+        async with every_lock(owner):
+            try:
+                updated = accounts().set_memory_enabled(
+                    owner.user_id,
+                    body.enabled,
+                    clear=body.clear,
+                    expected_generation=body.expected_generation,
+                )
+            except StaleMemoryError as exc:
+                raise HTTPException(
+                    409,
+                    {"code": "memory_changed", "message": "记忆设置已变化，请重新读取后再操作。"},
+                ) from exc
+            if body.expected_generation != updated["generation"]:
+                invalidate_memory_inputs(owner)
+            if body.clear:
+                checkpoint_later()
+            return memory_view(owner)
+
+    @app.delete("/api/memory/facts/{fact_id}")
+    async def delete_memory_fact(fact_id: str, request: Request):
+        owner = memory_owner(request)
+        async with every_lock(owner):
+            if not owner.runtime.store.delete_memory_fact(owner.user_id, fact_id):
+                raise HTTPException(404, "找不到这条记忆，可能已被删除。")
+            invalidate_memory_inputs(owner)
+            checkpoint_later()
+            return memory_view(owner)
 
     def idle_guest(request: Request):
         """The browser's guest session, checked to be free before its records move."""
@@ -2293,6 +2428,8 @@ def create_web_app(
 
     @app.post("/api/account/logout")
     async def sign_out(request: Request):
+        if "x-zhiming-session-epoch" in request.headers:
+            get_session(request, "auto")
         key = request.cookies.get(COOKIE, "")
         current = sessions.get(key)
         if current is not None and current.account is None:

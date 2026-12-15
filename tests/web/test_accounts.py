@@ -481,6 +481,7 @@ async def test_failed_import_cleanup_survives_account_rollback(
 ):
     client, _, runtimes = site
     reading_id, guest_id, traces = await guest_with_two_trace_files(client, runtimes)
+    guest = (await client.get("/api/session")).json()
     originals = {path.name: path.read_bytes() for path in traces.glob("*.jsonl")}
     real_copy, real_unlink = shutil.copyfile, Path.unlink
     destinations = []
@@ -518,7 +519,10 @@ async def test_failed_import_cleanup_survives_account_rollback(
         store.close()
     if restart:
         # Explicitly forgetting the guest must not erase the orphan-copy cleanup queue.
-        assert (await client.delete("/api/session")).status_code == 200
+        forgotten = await client.delete(
+            "/api/session", headers={"X-Zhiming-Session-Epoch": guest["session_epoch"]}
+        )
+        assert forgotten.status_code == 200
     monkeypatch.undo()
 
     if restart:
@@ -618,9 +622,10 @@ async def test_deleting_records_never_compacts_in_the_event_loop(project, monkey
     async with app.router.lifespan_context(app), client_for(app) as client:
         await guest_with_records(client)
         await register(client)  # deletes the guest's records
-        await client.post("/api/chat", json={"message": "抽一张牌"})
-        await client.delete("/api/readings")
-        await client.delete("/api/session")
+        chat = (await client.post("/api/chat", json={"message": "抽一张牌"})).json()
+        headers = {"X-Zhiming-Session-Epoch": chat["session_epoch"]}
+        assert (await client.delete("/api/readings", headers=headers)).status_code == 200
+        assert (await client.delete("/api/session", headers=headers)).status_code == 200
         await client.post("/api/account/delete", json={"password": PASSWORD})
     assert not [s for s in statements if "VACUUM" in s.upper()]
     assert checkpoints  # run in a worker thread instead, and finished before shutdown
@@ -629,8 +634,10 @@ async def test_deleting_records_never_compacts_in_the_event_loop(project, monkey
 async def test_export_states_its_scope_and_the_consent(site):
     client, _, _ = site
     await register(client)
-    await client.post("/api/chat", json={"message": "抽一张牌"})
-    data = (await client.get("/api/export")).json()
+    chat = (await client.post("/api/chat", json={"message": "抽一张牌"})).json()
+    data = (
+        await client.get("/api/export", headers={"X-Zhiming-Session-Epoch": chat["session_epoch"]})
+    ).json()
     assert data["format_version"] == 2
     assert "不是备份" in data["scope"]["purpose"]
     assert any("运行日志" in item for item in data["scope"]["excluded"])
@@ -686,7 +693,9 @@ async def test_guest_fuzzy_birth_resolved_time_survives_merge_and_relogin(site, 
     ).json()
     assert after["chart"]["result"]["pillars"] == before["chart"]["result"]["pillars"]
     assert after["chart"]["result"]["dayun"] == before["chart"]["result"]["dayun"]
-    exported = (await client.get("/api/export")).json()
+    exported = (
+        await client.get("/api/export", headers={"X-Zhiming-Session-Epoch": after["session_epoch"]})
+    ).json()
     assert "09:37" not in str(exported)
     assert exported["birth"]["time_period_label"] == "上午"
 

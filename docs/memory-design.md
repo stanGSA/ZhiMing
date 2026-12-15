@@ -1,6 +1,6 @@
 # ZhiMing 记忆架构设计
 
-> 状态：设计草案 v2，已按文末的评审意见修订，尚未实现
+> 状态：v2 的第 1 阶段已实现，使用方式和验收见第 12.1 节。第 2–5 阶段仍是设计草案。
 > 日期：初版与修订均为 2026-12-15（初版见提交 `fd71dcc`）
 > 文末依次是评审意见原文和修订说明。章节编号与初版保持一致，评审中"第 x 节"的引用仍然有效。
 
@@ -151,6 +151,7 @@ CREATE TABLE memory_tombstones(
 CREATE TABLE memory_jobs(
   job_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id TEXT NOT NULL,
   consent_version TEXT NOT NULL, -- 入队时的授权版本，执行时必须仍然一致
+  memory_generation INTEGER NOT NULL DEFAULT 0, -- 入队时的账号授权代次，停用后重新开启也会变化
   payload TEXT NOT NULL,         -- JSON：[{message_id, text, created_at}]，只含用户亲手输入，已排除危机等消息
   created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
 );
@@ -179,7 +180,7 @@ CREATE TABLE memory_events(
 );
 ```
 
-账号表 `accounts`（`memory/accounts.py`）增加两列：`memory_enabled`（默认 0）和 `memory_consent_version`。
+账号表 `accounts`（`memory/accounts.py`）增加三列。`memory_enabled` 默认为 0，`memory_consent_version` 记录用户同意的隐私说明版本，`memory_generation` 从 0 开始，在开关变化、删除或清空时递增。
 
 ### 4.2 受控词表 `memory/keys.yaml`
 
@@ -248,7 +249,7 @@ reading.feedback:    {category: feedback, type: enum, values: [resonated, not_re
 ### 5.2 会话沉淀：`consolidate`（第 4 阶段）
 
 - **不挂在 `release` 上。** 只有会话正常结束（空闲超时、用户开新对话、CLI 退出）时，才把本会话中可沉淀的 `raw_inputs` 写入 `memory_jobs`。清空记录、注销账号、关闭记忆开关时不入队，并删除该用户的待处理任务。
-- **两次复查。** 后台任务在调用模型之前，检查账号仍存在、记忆开关仍开启、授权版本与入队时一致；写入事务内再检查一次，防止处理过程中用户删除了数据或关闭了开关。
+- **两次复查。** 后台任务在调用模型之前，检查账号和任务仍存在、记忆开关仍开启、授权版本和代次均与入队时一致。写入事务内再检查一次，防止处理过程中用户删除了数据或关闭了开关。
 - **最小权限。** `memory_writer` 角色只注册 `propose_memory` 一个工具，只看任务载荷中的用户亲手输入。它输出结构化候选：`{key, value, message_id, start, end, subject, polarity, modality, permanence}`。
 - **以代码判定为准。** 模型给出的主体、否定、假设、时效判断只作参考，代码按 5.1 第 3 步重新判定，两者不一致就拒绝。
 - **撤回优先。** 来源消息早于撤回记录的候选，直接丢弃。
@@ -501,7 +502,7 @@ match = 与本次问题的体系或问题类型相同时为 1，否则为 0
 - `common/schemas.py`：`Reading` 增加 `memory_refs`。
 - `plugins/*/validation.py`：提供"用单个来源的事实核对一段文字"的函数，复用现有逻辑，不合并新旧事实。
 - `agents/consult.py`：校验 `sub_question` 中不夹带历史内容。
-- `memory/accounts.py`：增加 `memory_enabled` 和 `memory_consent_version`。
+- `memory/accounts.py`：增加 `memory_enabled`、`memory_consent_version` 和 `memory_generation`，在写入事务中复查任务归属与授权。
 - `memory/store.py`：`forget`、`export_user`、`delete_reading` 级联处理新表；追问回答纳入检索索引。
 - `web.py`：调用 `append_user` 时分开传用户亲手输入和拼接后的文本；新增记忆管理接口与页面；同步刷新所有功能页；只在会话正常结束时入队；清空和注销时取消任务；在定期清理中处理过期。
 
@@ -519,6 +520,31 @@ match = 与本次问题的体系或问题类型相同时为 1，否则为 0
 
 - 阶段 1 到 3 不依赖模型抽取，可以独立交付。阶段 4 之前，系统不会记住用户没有明确要求记住的内容。
 - 每个阶段的验收项都用单元测试或回归用例固定下来。
+
+### 12.1 第 1 阶段的使用与验收
+
+登录后打开页眉的「账号 → 长期记忆」。新注册和升级前的账号均默认关闭。用户可选择「同意并开启」「停用并保留」或「关闭并清空」。访客和本地 CLI 保留原有的会话行为。
+
+开启后，模型可以在新对话中使用最近三份解读的问题和摘要。当前会话通过安全检查的用户原话单独保存在内存中，不包括网页附加的牌阵、表单和恢复指令。停用会移除自动注入的历史、停止跨会话自动读取并清空各功能页的原话副本。生辰画像、当前对话和用户从「足迹」主动打开的解读仍可使用。第 1 阶段没有注册 `remember` 或启用后台抽取，因此正常使用时新的长期记忆列表为空。
+
+**原话来源。** 网页调用 `POST /api/chat` 时，用 `message` 传递完整问题，用 `raw_input` 单独传递拼接前的手写内容。姓名表单、醒来时的感受和咨询日期只给模型提供上下文。按钮自动生成的问题和直接采用的预填建议传 `raw_input: null`。服务端拒绝与完整问题不相符的原话。旧客户端省略该字段时，姓名、解梦、每日运势仍可对话，但不采集记忆证据。
+
+**跨标签页保护。** 网页在打开账号菜单、足迹抽屉或删除确认框时保留当前页的 `session_epoch`。导出与删除请求必须通过 `X-Zhiming-Session-Epoch` 传回该值，适用于 `GET /api/export`、`DELETE /api/session`、`DELETE /api/readings` 和 `DELETE /api/readings/{reading_id}`，访客同样适用。缺失标识或标识不属于当前 Cookie 对应的会话时，服务端返回 409（`session_changed`）。页面取消原操作，用户需核对当前账号后重新发起。不要在确认后临时获取新标识重试旧操作。
+
+| 接口 | 行为 |
+|---|---|
+| `GET /api/memory` | 返回当前登录账号的 `privacy_version`、`settings`、`facts` 和 `episodes`，停用后仍可管理保留的条目 |
+| `PUT /api/memory/settings` | 传入 `enabled` 与读取到的 `expected_generation`。开启时另传 `consent_version`，须等于当前 `privacy_version`。关闭时可传 `clear: true` 清空记忆 |
+| `DELETE /api/memory/facts/{fact_id}` | 删除本人单条记忆和索引，保留撤回标记。不存在或不属于本人的编号均返回 404 |
+| `GET /api/export` | 原个人数据副本增加 `memory`，含授权设置、条目及历史版本、证据和会话摘要，不含任务载荷与撤回标记 |
+
+隐私说明版本决定用户同意的条款，`memory_generation` 区分同一版本下的不同授权周期。开关变化、删除或清空会使旧代次及待处理任务失效。旧页面提交过时设置会收到 409，须重新读取后再操作。后续后台执行器提交结果时应在 `AccountStore.memory_job_write` 的事务内写入，检查账号、任务归属、授权版本和代次，禁止在事务中等待模型。
+
+专项回归使用隔离数据库。查看、单条删除和导出用例预置合成记忆。浏览器用例需要 Playwright Chromium。
+
+```sh
+uv run --extra web pytest -q tests/test_memory_inputs.py tests/test_memory_storage.py tests/test_memory_trace.py tests/web/test_memory_management.py tests/web/test_memory_account_switch.py tests/web/test_memory_sources.py tests/web/test_web_browser.py -k memory
+```
 
 ---
 

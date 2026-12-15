@@ -139,7 +139,7 @@ const STATUS_TEXT = {
   504: "服务响应超时，请稍后重试。",
 };
 
-async function api(path, options = {}) {
+async function api(path, { epoch = state?.session_epoch, download = false, ...options } = {}) {
   const scoped = new URL(path, location.origin);
   if (["/api/session", "/api/birth"].includes(scoped.pathname))
     scoped.searchParams.set("system", SYSTEM);
@@ -155,6 +155,7 @@ async function api(path, options = {}) {
       headers: {
         "Content-Type": "application/json",
         "X-Zhiming-Client": "web",
+        ...(epoch ? { "X-Zhiming-Session-Epoch": epoch } : {}),
         ...(state ? { "X-Zhiming-Birth-Version": String(birthDirty ? formBirthVersion : state.birth_version ?? 0) } : {}),
         ...options.headers,
       },
@@ -170,6 +171,7 @@ async function api(path, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+  if (download && response.ok) return response;
   let data = null;
   try {
     data = await response.json();
@@ -188,6 +190,11 @@ async function api(path, options = {}) {
     error.status = response.status;
     if (detail?.request_id) error.message += `（错误编号 ${detail.request_id}）`;
     if (error.code === "session_expired") sessionExpired();
+    if (error.code === "session_changed") {
+      closeSessionControls();
+      showNotice(error.message, [["刷新页面", () => location.reload()]]);
+      toast(error.message);
+    }
     throw error;
   }
   if (data === null) throw new Error("服务返回的内容无法读取，请刷新页面后重试。");
@@ -300,6 +307,116 @@ function accountField(label, id, autocomplete) {
   return labelled(label, input);
 }
 
+function closeSessionControls() {
+  $("#confirm-dialog")?.close("cancel");
+  const account = $("#account-dialog");
+  account?.close();
+  account?.replaceChildren();
+  closeDrawer();
+}
+
+// Keep the epoch of the dialog/drawer, even if another tab changes the cookie.
+// A direct download link cannot send the epoch header or display a 409 response.
+function bindExport(link, epoch) {
+  link.href = "#";
+  link.download = "";
+  link.onclick = async (event) => {
+    event.preventDefault();
+    if (!epoch) return;
+    try {
+      const response = await api("/api/export", { epoch, download: true });
+      const blob = await response.blob();
+      if (epoch !== state?.session_epoch) return;
+      const file = document.createElement("a");
+      const disposition = response.headers.get("Content-Disposition") || "";
+      file.download = disposition.match(/zhiming-records-\d{4}-\d{2}-\d{2}\.json/)?.[0] || "zhiming-records.json";
+      file.href = URL.createObjectURL(blob);
+      file.click();
+      setTimeout(() => URL.revokeObjectURL(file.href), 1000);
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+}
+
+function memorySection(epoch) {
+  const section = node("details", "account-section");
+  section.id = "account-memory";
+  const panel = node("div", "account-form");
+  const status = node("p");
+  status.setAttribute("role", "status");
+  const actions = node("div", "btn-row");
+  const items = node("div", "memory-items");
+  const info = node("a", "account-link", "查看长期记忆说明");
+  info.href = "/privacy#memory";
+  info.target = "_blank";
+  info.rel = "noopener";
+  panel.append(
+    status,
+    node("p", "", "开启后，最近三份解读的问题和摘要可用于新对话，使用真实模型时会一并发送。你直接输入的文字会在当前会话中单独保留，暂不自动提取长期偏好。"),
+    node("p", "", "停用后仍可查看和导出已有记忆。清空记忆不会删除生辰档案、足迹或当前对话。"),
+    info, actions, items,
+  );
+  section.append(node("summary", "", "长期记忆"), panel);
+
+  async function load(path = "/api/memory", options = {}) {
+    panel.querySelectorAll("button").forEach((item) => { item.disabled = true; });
+    status.textContent = options.method ? "正在更新…" : "正在读取…";
+    try {
+      const data = await api(path, { ...options, epoch });
+      if (!section.isConnected) return;
+      const { enabled, generation } = data.settings;
+      status.textContent = `长期记忆已${enabled ? "开启" : "关闭"} · ${data.facts.length} 条记忆 · ${data.episodes.length} 份摘要`;
+      const change = (enable, clear = false) => load("/api/memory/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: enable, clear, expected_generation: generation,
+          consent_version: enable ? data.privacy_version : null,
+        }),
+      });
+      const toggle = button(enabled ? "停用并保留" : "同意并开启", enabled ? "btn btn-ghost" : "btn btn-primary");
+      toggle.addEventListener("click", () => change(!enabled));
+      const clear = button("关闭并清空", "btn btn-danger");
+      clear.addEventListener("click", async () => {
+        if (await askConfirm({
+          title: "关闭并清空长期记忆？",
+          text: "将永久删除所有记忆、历史版本和会话摘要。你的足迹和生辰档案会保留。",
+          confirm: "确认清空", keep: "取消",
+        })) change(false, true);
+      });
+      actions.replaceChildren(toggle, clear);
+      items.replaceChildren();
+      for (const fact of data.facts) {
+        const row = node("div");
+        const remove = button("删除这条记忆", "btn btn-text");
+        remove.addEventListener("click", async () => {
+          if (await askConfirm({
+            title: "删除这条记忆？", text: "这条记忆和它的依据将被永久删除。原解读会保留。", confirm: "删除",
+          })) load(`/api/memory/facts/${encodeURIComponent(fact.fact_id)}`, { method: "DELETE" });
+        });
+        const kind = fact.status === "active" ? "当前" : "历史";
+        row.append(
+          node("p", "", `${kind} · ${fact.key} · ${fact.value}`),
+          node("p", "", fact.evidence),
+          remove,
+        );
+        items.append(row);
+      }
+      for (const episode of data.episodes) items.append(node("p", "", episode.digest));
+    } catch (error) {
+      status.textContent = error.message;
+      const retry = button("重新读取", "btn btn-ghost");
+      retry.addEventListener("click", () => load());
+      actions.replaceChildren(retry);
+      items.replaceChildren();
+    }
+  }
+  section.addEventListener("toggle", () => {
+    if (section.open) load();
+  });
+  return section;
+}
+
 function openAccount() {
   const dialog = $("#account-dialog");
   const account = state?.account;
@@ -332,13 +449,13 @@ function openAccount() {
     `${Number.isNaN(since.getTime()) ? "" : `注册于 ${since.toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })} · `}生辰档案与解读记录已保存到账号，可在任意设备登录查看。`,
   );
   const exportLink = node("a", "btn btn-ghost", "导出我的记录");
-  exportLink.href = "/api/export";
-  exportLink.download = "";
+  const epoch = state.session_epoch;
+  bindExport(exportLink, epoch);
   const logout = button("退出登录", "btn btn-ghost");
   logout.addEventListener("click", async () => {
     logout.disabled = true;
     try {
-      await api("/api/account/logout", { method: "POST", body: "{}" });
+      await api("/api/account/logout", { method: "POST", body: "{}", epoch });
       remember("zhiming.account", null);
       location.assign("/login");
     } catch (error) {
@@ -368,6 +485,7 @@ function openAccount() {
     passwordSubmit.disabled = true;
     try {
       const result = await api("/api/account/password", {
+        epoch,
         method: "POST",
         body: JSON.stringify({
           current_password: $("#current-password").value,
@@ -392,7 +510,7 @@ function openAccount() {
   const removalForm = node("form", "account-form");
   const removalSubmit = button("永久注销", "btn btn-danger", "submit");
   removalForm.append(
-    node("p", "", "将删除账号、生辰档案、全部解读与运行日志，并退出所有设备。此操作无法撤回，可先导出记录。"),
+    node("p", "", "将删除账号、生辰档案、长期记忆、全部解读与运行日志，并退出所有设备。此操作无法撤回，可先导出记录。"),
     accountField("输入密码确认", "delete-password", "current-password"),
     removalSubmit,
   );
@@ -405,6 +523,7 @@ function openAccount() {
     removalSubmit.disabled = true;
     try {
       await api("/api/account/delete", {
+        epoch,
         method: "POST",
         body: JSON.stringify({ password: $("#delete-password").value }),
       });
@@ -416,7 +535,7 @@ function openAccount() {
     }
   });
   removal.append(removalForm);
-  dialog.replaceChildren(node("h2", "", account.email), intro, actions, password, removal, privacy);
+  dialog.replaceChildren(node("h2", "", account.email), intro, actions, memorySection(epoch), password, removal, privacy);
   dialog.showModal();
 }
 
@@ -490,8 +609,6 @@ function injectChrome() {
   const foot = node("div", "drawer-foot");
   const exportLink = node("a", "btn btn-text", "导出记录");
   exportLink.id = "history-export";
-  exportLink.href = "/api/export";
-  exportLink.download = "";
   const clear = button("清空解读记录", "btn btn-text");
   clear.id = "history-clear";
   clear.setAttribute("data-lock", "");
@@ -544,6 +661,8 @@ function askFab() {
 }
 
 function openDrawer() {
+  if (!state) return;
+  bindExport($("#history-export"), state.session_epoch);
   $("#history-drawer").hidden = false;
   $("#scrim").hidden = false;
   $("#history-drawer").focus();
@@ -724,10 +843,25 @@ function renderTranscript() {
   else if ($("#welcome")) box.append($("#welcome").content.cloneNode(true));
 }
 
+// Suggested follow-ups and starter questions are composed on behalf of the user.
+// Keep their origin outside the prompt, including across a failed send and retry.
+const suggestedInputs = new WeakMap();
+
+function prefill(input, question) {
+  input.value = question;
+  suggestedInputs.set(input, input.value.trim());
+}
+
+function authoredInput(input) {
+  const text = input.value.trim();
+  const suggestion = suggestedInputs.get(input);
+  return !text || (suggestion && text.includes(suggestion)) ? null : text;
+}
+
 function draft(question) {
   if (busy || !state || !$("#message")) return;
   if (page.draft?.(question)) return;
-  $("#message").value = question;
+  prefill($("#message"), question);
   fitComposer();
   $("#message").focus();
   $("#chat-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -741,7 +875,7 @@ function fitComposer() {
   box.style.height = `${box.scrollHeight}px`;
 }
 
-async function send({ message, extra = {} }, birth) {
+async function send({ message, rawInput = null, extra = {} }, birth) {
   ++localStateEpoch;
   clearTimeout(refreshTimer);
   if (!state.messages.some((item) => (item.system || "auto") === SYSTEM))
@@ -764,12 +898,13 @@ async function send({ message, extra = {} }, birth) {
     const next = await api("/api/chat", {
       method: "POST",
       headers: { "X-Zhiming-Progress": progressId },
-      body: JSON.stringify({ message, system: SYSTEM, birth, ...extra,
+      body: JSON.stringify({ message, raw_input: rawInput, system: SYSTEM, birth, ...extra,
         ...(followupReadingId ? { reading_id: followupReadingId } : {}) }),
     });
     if (["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
       && next.messages.at(-1)?.status !== "crisis_support")
       acceptBirthVersion(next.birth_version);
+    suggestedInputs.delete($("#message"));
     const fresh = next.messages.at(-1)?.status === "submit_reading";
     applyState(next, false, false, fresh);
     // A page may take over what happens next (塔罗 turns the view to its face-down cards).
@@ -803,11 +938,12 @@ function initComposer() {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy || !state) return;
+    const rawInput = authoredInput($("#message"));
     const text = $("#message").value.trim();
     const composed = page.compose ? page.compose(text) : text ? { message: text } : null;
     if (!composed) return;
     if ($("#birth-form") && !validateBirth()) return;
-    await send(composed, $("#birth-form") ? birthInfo() : state.birth);
+    await send({ ...composed, rawInput }, $("#birth-form") ? birthInfo() : state.birth);
   });
   $("#message").addEventListener("input", fitComposer);
   $("#message").addEventListener("keydown", (event) => {
@@ -1115,6 +1251,7 @@ function filterHistory() {
 
 async function deleteReading(item) {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "删除这份解读？",
     text: `「${item.question.split("\n")[0]}」连同它的追问将被删除，无法撤回。各功能当前对话将重新开始，其他已保存的解读保留。`,
@@ -1123,7 +1260,7 @@ async function deleteReading(item) {
   });
   if (!confirmed || busy) return;
   try {
-    await api(`/api/readings/${encodeURIComponent(item.reading_id)}`, { method: "DELETE" });
+    await api(`/api/readings/${encodeURIComponent(item.reading_id)}`, { method: "DELETE", epoch });
     if (followupReadingId === item.reading_id) followupReadingId = null;
     if (currentReading?.reading_id === item.reading_id) renderReading(null);
     historyView.items = historyView.items.filter((entry) => entry.reading_id !== item.reading_id);
@@ -1138,6 +1275,7 @@ async function deleteReading(item) {
 
 async function clearReadings() {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "清空全部解读记录？",
     text: "将删除全部解读与追问，各功能当前对话将重新开始；生辰档案" + (state.account ? "与账号" : "") + "保留。此操作无法撤回，可先导出记录。",
@@ -1146,7 +1284,7 @@ async function clearReadings() {
   });
   if (!confirmed || busy) return;
   try {
-    const result = await api("/api/readings", { method: "DELETE" });
+    const result = await api("/api/readings", { method: "DELETE", epoch });
     followupReadingId = null;
     renderReading(null);
     historyView.items = [];
@@ -1163,6 +1301,14 @@ async function clearReadings() {
 
 function applyState(next, first = false, background = false, fresh = false) {
   if (next.system && next.system !== SYSTEM) return;
+  // Revision numbers and unsent form values belong to the original account.
+  // Discard them before comparing revisions or binding old controls to a new user.
+  if (state && (state.account?.email !== next.account?.email
+      || state.account?.created_at !== next.account?.created_at)) {
+    closeSessionControls();
+    location.replace(location.pathname);
+    return;
+  }
   // A restarted service numbers its revisions afresh: take its state as a first load.
   const restarted = Boolean(state?.instance && next.instance && state.instance !== next.instance);
   if (restarted) first = true;
@@ -1295,20 +1441,22 @@ function wireControls() {
 
 async function forgetRecords() {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "清除这段问道足迹？",
     text: state.account
-      ? "将删除此账号的生辰档案、全部解读记录、对话与运行日志；账号本身保留。此操作无法撤回。"
+      ? "将关闭并清空长期记忆，删除此账号的生辰档案、全部解读记录、对话与运行日志。账号本身保留，此操作无法撤回。"
       : "将删除当前浏览器会话的生辰资料、解读记录与对话。此操作无法撤回。",
     confirm: "确认清除",
     keep: "保留记录",
   });
   if (!confirmed || busy) return;
-  page.onNewSession?.({ forget: true });
   setBusy(true);
   ++localStateEpoch;
   try {
-    applyState(await api("/api/session", { method: "DELETE" }), true);
+    const cleared = await api("/api/session", { method: "DELETE", epoch });
+    page.onNewSession?.({ forget: true });
+    applyState(cleared, true);
     acceptBirthVersion(state.birth_version);
     followupReadingId = null;
     setBirthFeedback("", false);
@@ -3185,7 +3333,8 @@ function pickCard(index, card) {
   // round reset during the flight must neither send nor read the next round's state.
   const draw =
     picked.length === size
-      ? { message: $("#tarot-question").value.trim(), spread, picks: [...picked] }
+      ? { message: $("#tarot-question").value.trim(), rawInput: authoredInput($("#tarot-question")),
+          spread, picks: [...picked] }
       : null;
   const round = tarotRound;
   const target = $$("#tarot-spread .card-face")[picked.length - 1];
@@ -3232,7 +3381,7 @@ function drawCards(draw) {
   renderSpread(null);
   // The server shuffles the deck face down; these positions decide which cards are dealt.
   return send(
-    { message: draw.message, extra: { spread: draw.spread, picks: draw.picks } },
+    { message: draw.message, rawInput: draw.rawInput, extra: { spread: draw.spread, picks: draw.picks } },
     state.birth,
   );
 }
@@ -3254,6 +3403,7 @@ function resetTarot() {
 // while looking at a record comes back, unless the records themselves are being cleared.
 function newTarotSession({ forget = false } = {}) {
   resetTarot();
+  if (forget || !questionDraft) suggestedInputs.delete($("#tarot-question"));
   $("#tarot-question").value = forget ? "" : questionDraft || "";
   questionDraft = null;
   updateTarot(); // the slots follow when the new session's state arrives
@@ -3901,7 +4051,13 @@ const PAGES = {
         toast("请先从牌堆中选完牌。");
         return null;
       }
-      if (text) $("#tarot-question").value = text;
+      if (text) {
+        const input = $("#tarot-question");
+        if (authoredInput($("#message"))) {
+          suggestedInputs.delete(input);
+          input.value = text;
+        } else prefill(input, text);
+      }
       $("#message").value = "";
       fitComposer();
       beginPicking();
@@ -3909,7 +4065,7 @@ const PAGES = {
     },
     draft(question) {
       if (drawnCards().length || tarotPhase === "open") return false;
-      if (tarotPhase === "idle") $("#tarot-question").value = question;
+      if (tarotPhase === "idle") prefill($("#tarot-question"), question);
       $("#tarot-form").scrollIntoView({ behavior: "smooth", block: "center" });
       $("#tarot-question").focus({ preventScroll: true });
       return true;

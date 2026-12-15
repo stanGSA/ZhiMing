@@ -114,15 +114,16 @@ async def run_turn(
     token_budget: int = 60000,
     *,
     as_evidence: bool = True,
+    raw_input: str | None = None,
+    memory_generation: int | None = None,
     admission: bool = False,
     repair_steps: int = 0,
     on_tool_result: Callable[[ToolCall, ToolResult], TurnOutcome | None] | None = None,
 ) -> TurnOutcome:
     if as_evidence:
-        session.append_user(user_msg)
+        session.append_user(user_msg, raw_input=raw_input, memory_generation=memory_generation)
     else:
-        # Text written by another agent is context for the model, never evidence of what
-        # the user said; provenance checks only ever read session.user_messages.
+        # Another agent's text is context only, never profile or memory evidence.
         session.messages.append({"role": "user", "content": user_msg})
     guard = Guard(registry)
     budget = Budget(token_budget, parent=session.budget)
@@ -318,8 +319,7 @@ async def run_turn(
                             session,
                             "tool_result",
                             step=step,
-                            call=call.model_dump(),
-                            result=result.model_dump(),
+                            **registry.trace_payload(call, result),
                             latency_ms=round((tracer.clock() - started) * 1000, 3),
                         )
                         if result.ok:

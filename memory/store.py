@@ -6,6 +6,8 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+from memory.facts import MemoryStore
+
 
 class StaleBirthError(ValueError):
     """A browser result no longer belongs to the current birth revision."""
@@ -78,6 +80,7 @@ class Store:
                     "ALTER TABLE web_births ADD COLUMN resolved_birth_json TEXT NOT NULL DEFAULT '{}'"
                 )
             self.db.execute("PRAGMA user_version=6")
+        self.memory = MemoryStore(self.db)
 
     def cached_calculation(self, system, user_id, inputs, calculate):
         import hashlib
@@ -418,10 +421,18 @@ class Store:
             )
         ]
 
+    def memory_data(self, user_id: str) -> dict:
+        return self.memory.data(user_id)
+
+    def delete_memory_fact(self, user_id: str, fact_id: str) -> bool:
+        with self.db:
+            return self.memory.delete_fact(user_id, fact_id)
+
     def forget(self, user_id: str, compact: bool = True) -> None:
         """Delete every record of the user. compact=False skips VACUUM, which rewrites the
         whole database; the web service checkpoints in a background thread instead."""
         with self.db:
+            self.memory.clear(user_id)
             for table in (
                 "profiles",
                 "profile_history",
@@ -542,6 +553,8 @@ class Store:
                 )
                 if cursor.rowcount:
                     deleted.append(reading_id)
+            if deleted:
+                self.memory.remove_readings(user_id, deleted)
         return deleted
 
     def export_user(self, user_id: str) -> dict:
@@ -581,6 +594,7 @@ class Store:
             )
         return {
             "birth": saved[0] if saved else None,
+            "memory": self.memory_data(user_id),
             "profile": self.get_profile(user_id),
             "profile_history": [
                 {

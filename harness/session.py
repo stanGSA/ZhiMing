@@ -4,11 +4,21 @@ import copy
 import secrets
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_CALENDAR_TZ = "Asia/Shanghai"
+
+
+class RawInput(TypedDict):
+    """One consented message. Sequence is the position in this session's user_messages."""
+
+    message_id: str
+    text: str
+    created_at: str
+    sequence: int
+    generation: int
 
 
 def valid_timezone(name: Any) -> bool:
@@ -41,6 +51,10 @@ class Session:
     cache: dict[str, Any] = field(default_factory=dict)
     total_tokens: int = 0
     user_messages: list[str] = field(default_factory=list)
+    # Long-term memory evidence stays in the parent only, outside model-visible state.
+    raw_inputs: list[RawInput] = field(default_factory=list, repr=False)
+    # Controlled by the caller, outside reading state so restoring a draw cannot reset it.
+    allow_history_recall: bool = True
     default_seed: int | None = None
     # Deck positions chosen in the browser for the next draw; start_reading consumes them.
     pending_picks: tuple[int, ...] | None = None
@@ -88,6 +102,7 @@ class Session:
             profile=profile,
             state=state,
             user_messages=list(self.user_messages),
+            allow_history_recall=self.allow_history_recall,
             calendar_anchor=self.calendar_anchor,
             calendar_timezone=self.calendar_timezone,
             calendar_instant=self.calendar_instant,
@@ -128,10 +143,31 @@ class Session:
             },
         )
 
-    def append_user(self, text: str) -> None:
+    def append_user(
+        self, text: str, *, raw_input: str | None = None, memory_generation: int | None = None
+    ) -> None:
         self.user_messages.append(text)
         self.messages.append({"role": "user", "content": text})
         self.state["asked_this_turn"] = False
+        # Never fall back to text: it may include application instructions, form fields,
+        # safety messages or generated prompts. Only the authenticated caller opts in.
+        if (
+            raw_input
+            and memory_generation is not None
+            and self.allow_history_recall
+            and self.parent_id is None
+            and self.role == "orchestrator"
+        ):
+            created_at = self.calendar_instant or datetime.now(UTC)
+            self.raw_inputs.append(
+                {
+                    "message_id": uuid.uuid4().hex,
+                    "text": raw_input,
+                    "created_at": created_at.astimezone(UTC).isoformat(),
+                    "sequence": len(self.user_messages),
+                    "generation": memory_generation,
+                }
+            )
 
     def choose_picks(self, picks: tuple[int, ...] | None) -> None:
         """Deck positions sent with this request. A new reading takes them at start_reading; a

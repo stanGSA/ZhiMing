@@ -143,11 +143,23 @@ class Runtime:
             return TurnOutcome(status="crisis_support", text=text, data={"safety": {"flag": True}})
         return None
 
-    async def turn(self, message: str, *, safety_checked: bool = False) -> TurnOutcome:
-        """safety_checked: the caller already ran safety_response on the user's own words."""
+    async def turn(
+        self,
+        message: str,
+        *,
+        safety_checked: bool = False,
+        raw_input: str | None = None,
+        memory_generation: int | None = None,
+    ) -> TurnOutcome:
+        """Receive an optional original input and the server-verified generation at capture."""
+        if (
+            self.session.raw_inputs
+            and self.session.raw_inputs[-1]["generation"] != memory_generation
+        ):
+            self.session.raw_inputs.clear()
         self.compact_history()
         # Safety first: nothing about the calendar or profile may delay a crisis response.
-        safety = None if safety_checked else await self.safety_response(message)
+        safety = None if safety_checked else await self.safety_response(raw_input or message)
         if safety is not None:
             return safety
         self.session.refresh_calendar(self.clock())
@@ -167,6 +179,8 @@ class Runtime:
             self.tracer,
             self.max_steps,
             self.token_budget,
+            raw_input=raw_input,
+            memory_generation=memory_generation,
             admission=self.mode == "multi",
             repair_steps=2 if self.max_steps >= 6 else 0,
         )
@@ -186,6 +200,25 @@ class Runtime:
                 "本轮达到请求时限，请稍后继续或缩小问题范围。",
             )
 
+    def refresh_memory(self, *, include_recent: bool) -> None:
+        """Refresh the existing calculation profile and any authorized reading summaries."""
+        session = self.session
+        session.allow_history_recall = include_recent
+        if not include_recent:
+            session.raw_inputs.clear()
+        recent = self.store.recent_readings(session.user_id) if include_recent else []
+        session.messages[:] = [
+            message
+            for message in session.messages
+            if not (
+                message["role"] == "system"
+                and str(message.get("content", "")).startswith(MEMORY_NOTE)
+            )
+        ]
+        session.messages.insert(
+            2, {"role": "system", "content": memory_note(session.profile, recent)}
+        )
+
     def forget(self, compact: bool = True) -> None:
         # Traces first: if they cannot be removed, the records are still there to retry.
         directory = self.tracer.user_dir(self.session.user_id).resolve()
@@ -197,11 +230,15 @@ class Runtime:
         self.session.state.clear()
         self.session.cache.clear()
         self.session.user_messages.clear()
+        self.session.raw_inputs.clear()
+        if self.session.user_id.startswith("acct-"):
+            self.session.allow_history_recall = False
         self.session.total_tokens = 0
         self.session.birth_binding = None
         self.session.pinned_reading_id = None
 
     def close(self):
+        self.session.raw_inputs.clear()
         self.kb.close()
         self.store.close()
 
@@ -309,12 +346,10 @@ def create_runtime(
     kb = KnowledgeBase(root / config["kb"]["path"])
     store = Store(root / config["paths"]["app_db"])
     session = Session(user_id=user_id, default_seed=seed, profile=store.get_profile(user_id))
-    recent = store.recent_readings(user_id)
     system_prompt = MULTI_SYSTEM_PROMPT if mode == "multi" else SYSTEM_PROMPT
     session.messages.append({"role": "system", "content": system_prompt})
     clock = clock or (lambda: datetime.now(UTC))
     session.refresh_calendar(clock())
-    session.messages.append({"role": "system", "content": memory_note(session.profile, recent)})
     registry = Registry()
     plugins = [
         TarotPlugin(kb),
@@ -351,7 +386,7 @@ def create_runtime(
     for tool in tools:
         registry.register(tool)
     install(registry)
-    return Runtime(
+    runtime = Runtime(
         session,
         registry,
         model,
@@ -368,3 +403,7 @@ def create_runtime(
         reviewer_model=reviewer_model if reviewing else None,
         clock=clock,
     )
+    # The web layer checks account consent before enabling automatic history injection.
+    # Guests and local CLI sessions keep the pre-existing recent-reading behavior.
+    runtime.refresh_memory(include_recent=not user_id.startswith("acct-"))
+    return runtime

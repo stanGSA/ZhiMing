@@ -1313,6 +1313,14 @@ main {
 .account-form .btn {
   align-self: flex-start;
 }
+.memory-items:empty {
+  display: none;
+}
+.memory-items > * {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
 .account-link {
   display: inline-block;
   margin-top: 8px;
