@@ -441,8 +441,7 @@ class CostControl:
             (since, limit),
         ).fetchall()
         return [
-            {"user_id": r[0], "email": r[1], "tokens": int(r[2] or 0), "calls": r[3]}
-            for r in rows
+            {"user_id": r[0], "email": r[1], "tokens": int(r[2] or 0), "calls": r[3]} for r in rows
         ]
 
     def forget_user(self, user_id: str) -> None:

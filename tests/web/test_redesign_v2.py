@@ -137,7 +137,9 @@ async def test_server_branch_login_policy_and_almanac_hardening(client, monkeypa
     # sky_snapshot must not cache None on transient failure and must return copies.
     day = dt.date(2026, 11, 27)
     web._SKY_SNAPSHOT_CACHE.pop(day, None)
-    monkeypatch.setattr(web, "position", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(
+        web, "position", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
     assert web.sky_snapshot(day) is None
     assert day not in web._SKY_SNAPSHOT_CACHE
     monkeypatch.undo()
