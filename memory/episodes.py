@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from memory.history import render_snapshot
 from memory.retrieval import BEIJING, _question, _redact, index_item
+from memory.topics import labels
 
 SYSTEM_LABELS = {
     "bazi": "八字",
@@ -98,6 +99,8 @@ def write_episode(
     topics = sorted(
         {r["question_type"] for r in current}
         | {tag for r in entries for tag in json.loads(r["systems_used"])}
+        | {tag for r in current for tag in labels(_question(r), r["question_type"])}
+        | {tag for r in replies for tag in labels(_question(r))}
     )
     db.execute(
         "INSERT INTO episodes(episode_id,user_id,session_id,started_at,ended_at,reading_ids,"

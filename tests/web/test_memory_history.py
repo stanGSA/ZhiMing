@@ -534,3 +534,146 @@ def test_corrected_pin_never_reappears_through_recall_on_other_pages(signed_in, 
         rows = db.execute("SELECT value, pinned, status FROM memory_facts").fetchall()
         assert set(rows) == {("跳槽", 0, "corrected"), ("考研", 1, "active")}
         assert not db.execute("SELECT 1 FROM memory_fts WHERE memory_fts MATCH '跳槽'").fetchone()
+
+
+def test_previous_alias_skips_sibling_and_rejects_its_snapshot(signed_in, project):
+    page, _, runtimes = signed_in
+    wanted = draw_one(page, "上海跳槽合适吗", 0)["reading"]["reading_id"]
+    restart(page)
+    sibling = draw_one(page, "上海升职机会", 67)["reading"]["reading_id"]
+    restart(page)
+    model = runtimes[-1].model = Recorder(
+        response("recall", query="升职"),
+        response("peek_reading", reading_id=sibling),
+        response("peek_reading", reading_id="M1"),
+        ModelResponse(text=ANSWER),
+    )
+    reply = ask(page, "上次聊上海换工作时抽到了什么牌？", top=True)
+    assert reply.request.post_data_json["history_only"]
+    view = reply.json()
+    assert not view["reading"] and view["history_total"] == 2
+    assert view["messages"][-1]["text"] == ANSWER
+    lookup, refused, peek = model.results()
+    assert [r["item_id"] for r in lookup["data"]["items"]] == [wanted]
+    assert not refused["ok"] and peek["data"]["reading_id"] == wanted
+    expect(page.locator("#tarot-deck")).to_be_hidden()
+    with closing(sqlite3.connect(project / "data/app.db")) as db:
+        assert db.execute("SELECT item_id,use_count FROM memory_usage").fetchall() == [(wanted, 1)]
+
+
+def test_auto_topic_with_no_index_only_injects_related_locators(signed_in, project):
+    page, _, runtimes = signed_in
+    study = draw_one(page, "考研准备", 0)["reading"]["reading_id"]
+    restart(page)
+    distractor = draw_one(page, "求职准备", 67)["reading"]["reading_id"]
+    restart(page)
+    with closing(sqlite3.connect(project / "data/app.db")) as db, db:
+        db.execute("DELETE FROM memory_fts")
+    model = runtimes[-1].model = Recorder(
+        response("start_reading", question="最近的学业如何？", systems=["tarot"]),
+        response("ask_user", question="具体想了解哪方面？"),
+    )
+    result = draw_one(page, "最近的学业如何？", 0)
+    assert result["messages"][-1]["status"] == "ask_user"
+    (note,) = [
+        m["content"]
+        for m in model.seen_messages[1]
+        if m["role"] == "system" and m["content"].startswith(RELATED_NOTE)
+    ]
+    assert study in note and distractor not in note
+    assert "月亮" not in note and "逆位" not in note and "研究生考试" not in note
+
+
+def test_date_and_alias_respect_city_and_preserve_empty_result(signed_in, project):
+    page, _, _ = signed_in
+    rid = draw_one(page, "上海跳槽", 0)["reading"]["reading_id"]
+    prior = datetime.now(ZoneInfo("Asia/Shanghai")).replace(day=1) - timedelta(days=2)
+    with closing(sqlite3.connect(project / "data/app.db")) as db:
+        with db:
+            db.execute(
+                "UPDATE readings SET created_at=? WHERE reading_id=?",
+                (prior.astimezone(UTC).isoformat(), rid),
+            )
+        restart(page)
+        miss = ask(page, "上个月聊北京换工作时抽到了什么牌？", top=True).json()
+        assert miss["messages"][-1]["text"] == "没有找到匹配的历史记录。"
+        assert not db.execute("SELECT 1 FROM memory_usage").fetchone()
+        restart(page)
+        found = ask(page, "上个月聊上海换工作时抽到了什么牌？", top=True).json()
+        assert "月亮 逆位" in found["messages"][-1]["text"]
+        assert db.execute("SELECT item_id,use_count FROM memory_usage").fetchall() == [(rid, 1)]
+
+
+def test_city_scope_on_history_punctuation_does_not_charge_wrong_record(signed_in, project):
+    page, _, runtimes = signed_in
+    target = draw_one(page, "上海跳槽合适吗", 0)["reading"]["reading_id"]
+    restart(page)
+    draw_one(page, "上海升职机会", 67)
+    with closing(sqlite3.connect(project / "data/app.db")) as db:
+        for query in (
+            "上次聊北京换工作时抽到了什么牌？",
+            "上次聊北京换工作，抽到了什么牌？",
+            "上次聊北京换工作的牌面是什么？",
+        ):
+            restart(page)
+            reply = ask(page, query, top=True)
+            assert reply.request.post_data_json["history_only"]
+            view = reply.json()
+            assert view["messages"][-1]["text"] == "没有找到匹配的历史记录。"
+            assert not view["reading"] and view["history_total"] == 2
+            assert not db.execute("SELECT 1 FROM memory_usage").fetchone()
+        restart(page)
+        model = runtimes[-1].model = Recorder(
+            response("recall", query="上海跳槽"),
+            ModelResponse(text="没有找到匹配的历史记录。"),
+        )
+        ask(page, "上次聊北京换工作，抽到了什么牌？", top=True)
+        assert model.results()[0]["data"]["status"] == "not_found"
+        assert not db.execute("SELECT 1 FROM memory_usage").fetchone()
+        restart(page)
+        runtimes[-1].model = DemoModel()
+        found = ask(page, "上次聊上海换工作的牌面是什么？", top=True).json()
+        assert "月亮 逆位" in found["messages"][-1]["text"]
+        assert db.execute("SELECT item_id,use_count FROM memory_usage").fetchall() == [(target, 1)]
+
+
+def test_exam_terms_restore_original_and_alias_without_losing_broad_choice(signed_in, project):
+    page, _, _ = signed_in
+    grad = draw_one(page, "我准备考研", 0)["reading"]["reading_id"]
+    restart(page)
+    civil = draw_one(page, "我准备考公", 67)["reading"]["reading_id"]
+    for subject, card in (("考研", "月亮"), ("研究生考试", "月亮"), ("考公", "太阳")):
+        restart(page)
+        view = ask(page, f"上次聊{subject}时抽到了什么牌？", top=True).json()
+        assert card + " 逆位" in view["messages"][-1]["text"]
+        assert not view["reading"] and view["history_total"] == 2
+    restart(page)
+    view = ask(page, "上次聊学业时抽到了什么牌？", top=True).json()
+    assert view["history_pending"] and view["messages"][-1]["status"] == "ask_user"
+    assert all(s in view["messages"][-1]["text"] for s in ["我准备考研", "我准备考公"])
+    with closing(sqlite3.connect(project / "data/app.db")) as db:
+        assert dict(db.execute("SELECT item_id,use_count FROM memory_usage")) == {grad: 2, civil: 1}
+
+
+@pytest.mark.parametrize("clear_fts", [False, True])
+def test_exam_terms_model_context_excludes_other_exam(signed_in, project, clear_fts):
+    page, _, runtimes = signed_in
+    grad = draw_one(page, "考研如何复习", 0)["reading"]["reading_id"]
+    restart(page)
+    civil = draw_one(page, "我准备考公", 67)["reading"]["reading_id"]
+    restart(page)
+    if clear_fts:
+        with closing(sqlite3.connect(project / "data/app.db")) as db, db:
+            db.execute("DELETE FROM memory_fts")
+    q = "我准备考研"
+    model = runtimes[-1].model = Recorder(
+        response("start_reading", question=q, systems=["tarot"]),
+        response("ask_user", question="还想了解什么？"),
+    )
+    draw_one(page, q, 7)
+    (note,) = [
+        m["content"]
+        for m in model.seen_messages[1]
+        if m["role"] == "system" and m["content"].startswith(RELATED_NOTE)
+    ]
+    assert grad in note and civil not in note and "考公" not in note

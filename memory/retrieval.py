@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from common.birth_sampling import redact_sampled_time_text
 from common.input_evidence import RANGE_EXPR, chinese_number
 from memory.claims import KEYS, valid_value
+from memory.topics import TopicQuery, labels, located_topic
 
 if TYPE_CHECKING:
     import sqlite3
@@ -231,21 +232,70 @@ def _in_range(item: dict, lo: date | None, hi: date | None) -> bool:
     return (lo is None or _day(item) >= lo) and (hi is None or _day(item) <= hi)
 
 
+_TOPIC_END = (
+    r"(?:时|的?时候|的?那次|[，,。！？!?；;]|抽(?:到|了|的|过|牌)|"
+    r"的?(?:塔罗|八字|占星|姓名|梦境)?(?:牌面|解读|记录|结果|问题|建议))"
+)
+
+
 def explicit_topic(query: str) -> str | None:
-    # A user-specified literal topic is a constraint, not a fuzzy match.
+    # An explicit phrase constrains all routes, even if the model rewrites its query.
     match = re.search(
-        r"[「“](.{1,30}?)[」”]|(?:(?:聊|(?<!请)问)(?:了|过|到)?|关于)"
-        r"([^，。？?]{2,30}?)(?:时|的(?:那次|时候|问题|记录|(?:塔罗|八字|占星|姓名|梦境)?解读))",
+        r"[「“](.{1,30}?)[」”]|(?:(?:聊|(?<![请追询])问)(?:了|过|到)?的?|关于)"
+        r"([^，,。！？!?；;]{2,30}?)" + _TOPIC_END,
         query,
     )
     if not match:
-        return None
+        # "上个月的上海换工作记录" omits 聊/关于. Only treat a known
+        # subject as a constraint here, not a generic request like 上次抽牌时.
+        short = re.search(
+            r"(?:上(?:一)?[次回]|上个?月|上周|昨天|前天)的?"
+            r"([^，,。！？!?；;]{2,24}?)" + _TOPIC_END,
+            query,
+        )
+        return short[1] if short and labels(short[1]) else located_topic(query)
     value = (match[1] or match[2]).strip(" 「」“”")
-    return value if value and not re.search(r"什么|哪个|上次|这次", value) else None
+    if re.search(r"什么|哪个|上次|这次", value) or re.fullmatch(
+        r"(?:塔罗|八字|占星|姓名|梦境|历史|追问)?(?:解读|记录|牌面|问题|结果)?", value
+    ):
+        return located_topic(query)
+    return value
 
 
 def _systems(system: str | Sequence[str] | None) -> set[str]:
     return {system} if isinstance(system, str) else set(system or ())
+
+
+def _topic_matches(catalog: list[dict], focus: TopicQuery) -> set[tuple[str, str]]:
+    """Resolve old and new records from the same sanitized source fields.
+
+    Parent questions give context to short follow-ups. An episode locator exposes
+    every linked reading to peek, so a mixed episode cannot satisfy a narrow scope.
+    """
+    if not (focus.explicit or focus.terms):
+        return set()
+    matched: set[tuple[str, str]] = set()
+    for row in catalog:
+        kind = row["kind"]
+        if kind == "episode":
+            ids = row["reading_ids"]
+            eligible = bool(ids) and all(("reading", rid) in matched for rid in ids)
+        else:
+            eligible = focus.matches(
+                row.get("value", row["question"]),
+                question_type=row["question_type"],
+                topic=KEYS[row["key"]].get("topic") if kind == "fact" else None,
+            )
+            if (
+                kind == "response"
+                and not eligible
+                and ("reading", row["parent_id"]) in matched
+                and not labels(row["question"])
+            ):
+                eligible = True
+        if eligible:
+            matched.add((kind, row["item_id"]))
+    return matched
 
 
 def _score(item: dict, now: datetime, relevance: float, match: bool) -> float:
@@ -321,6 +371,7 @@ class SQLiteRetriever:
         """Resolve 上次 without BM25. Return *all* ties on the newest Beijing day."""
         systems = _systems(system)
         topic = topic or explicit_topic(query)
+        focus = TopicQuery(query, topic)
         lo, hi = _period(query, since, until, datetime.now(UTC))
         with self._snapshot(user_id, generation):
             rows = [
@@ -328,7 +379,10 @@ class SQLiteRetriever:
                 for item in self._history(user_id, exclude_id)
                 if (not systems or systems.intersection(item["systems"]))
                 and (not question_type or question_type == item["question_type"])
-                and (not topic or topic in item["question"])
+                and (
+                    not (topic or focus.terms)
+                    or focus.matches(item["question"], question_type=item["question_type"])
+                )
                 and _in_range(item, lo, hi)
             ]
         rows.sort(key=_when, reverse=True)
@@ -401,11 +455,21 @@ class SQLiteRetriever:
                 topics=json.loads(row["topics"]),
             )
 
-    def _hits(self, user_id: str, query: str) -> dict[tuple[str, str], float]:
-        tokens = list(dict.fromkeys(_bigrams(query)))[:96]
-        if not tokens:
+    def _hits(
+        self, user_id: str, query: str, focus: TopicQuery, narrow: bool
+    ) -> dict[tuple[str, str], float]:
+        original = list(dict.fromkeys(_bigrams(query)))[:96]
+        # A synonym is one FTS phrase of adjacent bigrams. An isolated 工作
+        # from 换工作 would incorrectly retrieve 找工作 and every other job.
+        phrases = [" ".join(_bigrams(word)) for word in focus.phrases[:48]]
+        if not original and not phrases:
             return {}
-        expression = " OR ".join(f'"{token}"' for token in tokens)
+        expression = " OR ".join(f'"{token}"' for token in dict.fromkeys(original + phrases))
+        if narrow:
+            required = " OR ".join(f'"{phrase}"' for phrase in phrases)
+            expression = (
+                required if query.strip() in focus.phrases else f"({required}) AND ({expression})"
+            )
         rows = self.db.execute(
             "SELECT kind,item_id,bm25(memory_fts) AS rank FROM memory_fts "
             "WHERE user_id=? AND memory_fts MATCH ?",
@@ -430,8 +494,9 @@ class SQLiteRetriever:
     ) -> list[dict]:
         now = datetime.now(UTC)
         systems = _systems(system)
-        if not automatic:
-            topic = topic or explicit_topic(query)
+        topic = topic or (located_topic(query) if automatic else explicit_topic(query))
+        focus = TopicQuery(query, topic)
+        narrow = not topic and bool(focus.phrases)
         try:
             lo, hi = _period(query, since, until, now)
         except ValueError:
@@ -441,7 +506,7 @@ class SQLiteRetriever:
             lo = hi = None
         dated = bool(lo or hi)
         with self._snapshot(user_id, generation):
-            hits = self._hits(user_id, query)
+            hits = self._hits(user_id, query, focus, narrow)
             counts = {
                 (r["kind"], r["item_id"]): r["use_count"]
                 for r in self.db.execute("SELECT * FROM memory_usage WHERE user_id=?", (user_id,))
@@ -452,26 +517,28 @@ class SQLiteRetriever:
         # constrains *every* route, including the fallback.
         pool = []
         candidates = []
-        # A reply may be about its parent's topic even if its own question is
-        # just "还有呢？". Apply the scope before ranking and limiting results.
-        matching_parents = set()
-        if topic:
-            matching_parents = {
-                row["item_id"]
-                for row in catalog
-                if row["kind"] == "reading" and topic in row["question"]
-            }
+        matching = _topic_matches(catalog, focus)
         for item in catalog:
             kind = item["kind"]
             if kinds is not None and kind not in kinds:
                 continue
-            if topic and not (
-                topic in item["question"]
-                or item["parent_id"] in matching_parents
-                or topic in item.get("topics", ())
-                or topic in item.get("value", "")
-            ):
+            key = (kind, item["item_id"])
+            same_topic = key in matching
+            if topic and not same_topic:
                 continue
+            # System and date alone cannot justify injecting a different
+            # subject. A precise FTS phrase can still locate an answer.
+            if narrow and not same_topic and (key not in hits or kind == "episode"):
+                # Retain the existing fallback for unclassified legacy questions
+                # on a broad request only when no topic evidence is available.
+                if not (
+                    automatic
+                    and focus.broad
+                    and not matching
+                    and kind == "reading"
+                    and not labels(item["question"], item["question_type"])
+                ):
+                    continue
             same_system = bool(systems.intersection(item["systems"]))
             if systems and not automatic and not same_system:
                 continue
@@ -480,11 +547,10 @@ class SQLiteRetriever:
                 continue
             same_type = bool(question_type and question_type == item["question_type"])
             match = same_system or same_type
-            key = (kind, item["item_id"])
             item.setdefault("use_count", counts.get(key, 0))
             routes = []
             if (
-                topic
+                same_topic
                 or match
                 or any(
                     isinstance(tag, str) and tag and tag in query for tag in item.get("topics", ())
@@ -512,4 +578,11 @@ class SQLiteRetriever:
             # An explicit date must still retrieve a record from years ago.
             if not automatic or "time" in item["routes"] or item["score"] >= MIN_SCORE:
                 ranked.append(item)
+        # For a single concrete subject prefer the requested system if it
+        # survived the cut. Cross-system matches still work when it did not.
+        if automatic and systems and not dated and not focus.broad and len(focus.terms) == 1:
+            if any(r["kind"] != "fact" and systems.intersection(r["systems"]) for r in ranked):
+                ranked = [
+                    r for r in ranked if r["kind"] == "fact" or systems.intersection(r["systems"])
+                ]
         return _top(ranked)
