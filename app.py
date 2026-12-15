@@ -38,7 +38,10 @@ from harness.registry import Registry
 from harness.session import Session
 from harness.trace import Tracer
 from knowledge.kb import KnowledgeBase
+from memory.claims import parse_claim
+from memory.render import MEMORY_NOTE, core_note
 from memory.store import Store
+from memory.tools import MemoryTools
 from plugins.astro import AstroPlugin
 from plugins.bazi import BaziPlugin
 from plugins.daily import DailyPlugin
@@ -60,6 +63,7 @@ class Runtime:
     max_steps: int
     token_budget: int
     safety_config: dict
+    memory_tools: MemoryTools | None = None
     mode: str = "single"
     specialist_model: object | None = None
     request_timeout_s: float | None = None
@@ -143,6 +147,35 @@ class Runtime:
             return TurnOutcome(status="crisis_support", text=text, data={"safety": {"flag": True}})
         return None
 
+    async def memory_command(
+        self, raw_input: str | None, generation: int | None, *, correction_id: str | None = None
+    ) -> TurnOutcome | None:
+        """Resolve explicit requests before composing a reading, including in offline mode."""
+        if not raw_input or self.memory_tools is None:
+            return None
+        claim = parse_claim(raw_input)
+        if claim is None:
+            return None
+        if generation is None or not self.session.allow_history_recall:
+            return TurnOutcome(
+                status="memory",
+                text="长期记忆未开启。你可以在「我的记忆」中查看设置。",
+                data={"op": "REJECT", "reason": "disabled"},
+            )
+        self.session.refresh_calendar(self.clock())
+        outcome = await self.memory_tools.execute(
+            self.session,
+            self.registry,
+            self.tracer,
+            raw_input,
+            generation,
+            claim,
+            correction_id=correction_id,
+        )
+        if outcome.data["op"] != "REJECT":
+            self.refresh_memory(include_recent=True)
+        return outcome
+
     async def turn(
         self,
         message: str,
@@ -162,6 +195,12 @@ class Runtime:
         safety = None if safety_checked else await self.safety_response(raw_input or message)
         if safety is not None:
             return safety
+        if not safety_checked:
+            command = await self.memory_command(raw_input, memory_generation)
+            if command is not None:
+                return command
+        if self.memory_tools and self.session.allow_history_recall:
+            self.refresh_memory(include_recent=memory_generation is not None)
         self.session.refresh_calendar(self.clock())
         # One budget per user request, shared by the orchestrator and every specialist. The
         # wall-clock deadline guards multi-agent fan-out only; single mode keeps week 1-3 limits.
@@ -207,6 +246,11 @@ class Runtime:
         if not include_recent:
             session.raw_inputs.clear()
         recent = self.store.recent_readings(session.user_id) if include_recent else []
+        facts = (
+            self.store.memory.active_facts(session.user_id)
+            if include_recent and self.memory_tools
+            else []
+        )
         session.messages[:] = [
             message
             for message in session.messages
@@ -215,9 +259,11 @@ class Runtime:
                 and str(message.get("content", "")).startswith(MEMORY_NOTE)
             )
         ]
-        session.messages.insert(
-            2, {"role": "system", "content": memory_note(session.profile, recent)}
-        )
+        if self.memory_tools:
+            note, session.core_facts = core_note(session.profile, recent, facts)
+        else:
+            note = memory_note(session.profile, recent)
+        session.messages.insert(2, {"role": "system", "content": note})
 
     def forget(self, compact: bool = True) -> None:
         # Traces first: if they cannot be removed, the records are still there to retry.
@@ -231,6 +277,7 @@ class Runtime:
         self.session.cache.clear()
         self.session.user_messages.clear()
         self.session.raw_inputs.clear()
+        self.session.core_facts = ()
         if self.session.user_id.startswith("acct-"):
             self.session.allow_history_recall = False
         self.session.total_tokens = 0
@@ -251,9 +298,6 @@ class Runtime:
             close = getattr(model, "close", None)
             if close is not None:
                 await close()
-
-
-MEMORY_NOTE = "画像与最近记录："
 
 
 def memory_note(profile: dict, recent_readings: list[dict]) -> str:
@@ -386,6 +430,10 @@ def create_runtime(
     for tool in tools:
         registry.register(tool)
     install(registry)
+    memory_tools = MemoryTools(store.memory) if user_id.startswith("acct-") else None
+    if memory_tools:
+        for tool in memory_tools.tools():
+            registry.register(tool)
     runtime = Runtime(
         session,
         registry,
@@ -396,6 +444,7 @@ def create_runtime(
         config["limits"]["orchestrator_max_steps"],
         config["limits"]["request_token_budget"],
         config.get("safety", {}),
+        memory_tools=memory_tools,
         mode=mode,
         specialist_model=specialist_model,
         request_timeout_s=config["limits"].get("request_timeout_s"),

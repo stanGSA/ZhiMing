@@ -44,6 +44,7 @@ from common.birth_sampling import (
     sanitize_reading_for_client,
 )
 from common.regions import region_options, selected_region
+from common.safety import AMBIGUOUS_DISTRESS, CRISIS
 from common.schemas import ReadInput
 from common.time_utils import NeedsInput
 from harness.failures import failure
@@ -62,6 +63,7 @@ from memory.accounts import (
     token_digest,
     verify_password,
 )
+from memory.claims import COMMAND_PREFIX, parse_claim
 from memory.store import Store
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
 from plugins.bazi.calculator import GAN, GAN_WX, WX, compute_bazi, ten_god
@@ -238,6 +240,8 @@ class ChatInput(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     # The browser can send a composed prompt with no user-authored part at all.
     raw_input: str | None = Field(default=None, max_length=4000)
+    memory_only: bool = False
+    expected_generation: int | None = Field(default=None, ge=0, strict=True)
     system: SystemName = "auto"
     reading_id: str | None = Field(default=None, min_length=1, max_length=80)
     birth: BirthInfo = Field(default_factory=BirthInfo)
@@ -349,6 +353,24 @@ class MemorySettingsInput(BaseModel):
     expected_generation: int = Field(ge=0)
     consent_version: str | None = Field(default=None, max_length=32)
     clear: bool = False
+
+
+class MemoryAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_generation: int = Field(ge=0)
+
+
+class MemoryIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class MemoryCommand(MemoryAction, MemoryIntent):
+    fact_id: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class MemoryPin(MemoryAction):
+    pinned: bool
 
 
 class PasswordChange(BaseModel):
@@ -743,6 +765,7 @@ def create_web_app(
             try:
                 now = time.time()
                 discard_trace_copies(store)
+                store.memory.expire_due()
                 if adopt:
                     # Pre-lease records exist only before the first start of this version.
                     store.adopt_web_identities(now + MAX_IDLE)
@@ -1449,6 +1472,15 @@ def create_web_app(
             "instance": instance,
             "account": owner.account,
             "session_epoch": session.runtime.session.id,
+            "memory_command_prefix": COMMAND_PREFIX,
+            "memory_generation": (
+                accounts().memory_settings(owner.user_id)["generation"] if owner.account else None
+            ),
+            "memory_spread": (
+                session.runtime.session.preferences.get("tarot.spread")
+                if session.system == "tarot"
+                else None
+            ),
             "session_revision": session.session_revision,
             "birth_version": (session.owner or session).birth_version,
             "birth_stale": session.birth_stale,
@@ -1560,7 +1592,8 @@ def create_web_app(
 
     @app.post("/api/chat")
     async def chat(body: ChatInput, request: Request):
-        session = get_session(request, body.system)
+        is_command = body.memory_only or bool(body.raw_input and parse_claim(body.raw_input))
+        session = get_session(request, body.system, require_epoch=is_command)
         owner = session.owner or session
         available(session)
         async with session.lock:
@@ -1584,14 +1617,6 @@ def create_web_app(
             uses_birth = False
             birth_version = None
             try:
-                if body.picks:
-                    # The first draw opens the round; a reply within it keeps its question and
-                    # takes the latest choice, as Session.choose_picks does for the reading.
-                    session.tarot_round = {
-                        "question": (session.tarot_round or {}).get("question", body.message),
-                        "spread": body.spread,
-                        "picks": list(body.picks),
-                    }
                 # The direct/demo chart path also passes safety before any computation.
                 safety_profile = {}
                 if body.birth.location_id:
@@ -1611,6 +1636,62 @@ def create_web_app(
                         ]
                     )
                     return {**state(session), "busy": False}
+                settings = accounts().memory_settings(owner.user_id) if owner.account else None
+                generation = settings["generation"] if settings and settings["enabled"] else None
+                # A standalone command is not a new reading or a request to restore one.
+                # Do this before mutating form, birth, draw or follow-up state.
+                if is_command:
+                    if not owner.account:
+                        raise HTTPException(403, "登录后可在「我的记忆」中开启长期记忆。")
+                    if body.expected_generation != settings["generation"]:
+                        raise HTTPException(
+                            409,
+                            {
+                                "code": "memory_changed",
+                                "message": "记忆设置已变化，操作已取消。请刷新后重新确认。",
+                            },
+                        )
+                    for context in family(owner):
+                        if context is not session:
+                            available(context)
+                    command = await session.runtime.memory_command(body.raw_input, generation)
+                    if not command:
+                        raise HTTPException(422, "请明确说明要记住、更正或忘掉的内容。")
+                    if command.data["op"] != "REJECT":
+                        for context in family(owner):
+                            if context is not session:
+                                refresh_memory(context)
+                    session.messages.extend(
+                        [
+                            {"role": "user", "text": body.raw_input, "system": body.system},
+                            {
+                                "role": "assistant",
+                                "status": "memory",
+                                "text": command.text,
+                                "system": body.system,
+                            },
+                        ]
+                    )
+                    return {**state(session), "busy": False}
+                if (
+                    body.system == "tarot"
+                    and generation is not None
+                    and "spread" not in body.model_fields_set
+                    and not body.picks
+                    and not saved_target
+                    and not session.tarot_round
+                ):
+                    body.spread = session.runtime.session.preferences.get(
+                        "tarot.spread", body.spread
+                    )
+                if body.picks:
+                    # The first draw opens the round; a reply within it keeps its question and
+                    # takes the latest choice, as Session.choose_picks does for the reading.
+                    session.tarot_round = {
+                        "question": (session.tarot_round or {}).get("question", body.message),
+                        "spread": body.spread,
+                        "picks": list(body.picks),
+                    }
                 chart_question = None
                 effective_birth = body.birth
                 resolved_birth = None
@@ -1783,16 +1864,19 @@ def create_web_app(
                     return {**state(session), "busy": False}
                 # Set on every request, so a choice never carries over to a later question.
                 session.runtime.session.choose_picks(tuple(body.picks) if body.picks else None)
-                settings = accounts().memory_settings(owner.user_id) if owner.account else None
+                # A delayed ordinary question can still be answered, but its evidence
+                # must not be attributed to a later grant. Older clients omit the field.
+                evidence_current = (
+                    "expected_generation" not in body.model_fields_set
+                    or body.expected_generation == generation
+                )
                 try:
                     outcome = await asyncio.wait_for(
                         session.runtime.turn(
                             message,
                             safety_checked=True,
-                            raw_input=body.raw_input,
-                            memory_generation=(
-                                settings["generation"] if settings and settings["enabled"] else None
-                            ),
+                            raw_input=body.raw_input if evidence_current else None,
+                            memory_generation=generation,
                         ),
                         timeout=360,
                     )
@@ -1933,6 +2017,7 @@ def create_web_app(
                     context.runtime.session.cache.clear()
                     context.runtime.session.user_messages.clear()
                     context.runtime.session.raw_inputs.clear()
+                    context.runtime.session.core_facts = ()
                 context.runtime.session.birth_binding = None
                 context.runtime.session.pinned_reading_id = None
                 context.runtime.session.birth_context = None
@@ -2129,8 +2214,8 @@ def create_web_app(
 
     # ---------- Long-term memory management (independent of the reading archive) ----------
 
-    def memory_owner(request: Request):
-        return require_account(get_session(request, "auto"))
+    def memory_owner(request: Request, *, require_epoch: bool = False):
+        return require_account(get_session(request, "auto", require_epoch=require_epoch))
 
     def memory_view(owner):
         return {
@@ -2149,6 +2234,65 @@ def create_web_app(
     @app.get("/api/memory")
     async def view_memory(request: Request):
         return memory_view(memory_owner(request))
+
+    @app.post("/api/memory/intent")
+    async def memory_intent(body: MemoryIntent, request: Request):
+        # Guests also need ordinary narratives to reach the right feature. This
+        # decision grants no authority and never captures evidence or calls a model.
+        get_session(request, "auto", require_epoch=True)
+        return {"is_command": parse_claim(body.text) is not None}
+
+    def check_grant(owner, generation):
+        settings = accounts().memory_settings(owner.user_id)
+        if not settings["enabled"] or settings["generation"] != generation:
+            raise HTTPException(409, "长期记忆未开启或授权已变化，请重新查看记忆设置。")
+
+    @app.post("/api/memory/commands")
+    async def submit_memory_command(body: MemoryCommand, request: Request):
+        owner = memory_owner(request, require_epoch=True)
+        async with every_lock(owner):
+            check_grant(owner, body.expected_generation)
+            text = body.text.strip()
+            # A private settings form must never forward rejected text to a model.
+            if owner.safety_pending or CRISIS.search(text) or AMBIGUOUS_DISTRESS.search(text):
+                raise HTTPException(422, "这段内容不适合作为长期记忆保存。")
+            # The dialog belongs to the page that opened it. Its commands and
+            # chat commands share that conversation's evidence and write limit.
+            origin = next(
+                ctx
+                for ctx in family(owner)
+                if ctx.runtime.session.id == request.headers["x-zhiming-session-epoch"]
+            )
+            outcome = await origin.runtime.memory_command(
+                text, body.expected_generation, correction_id=body.fact_id
+            )
+            if outcome is None:
+                raise HTTPException(422, "请明确说明要记住、更正或忘掉的内容。")
+            if outcome.data["op"] == "REJECT":
+                if body.fact_id is not None and outcome.data["reason"] == "not_found":
+                    raise HTTPException(404, "所选的近期关注已失效，请重新选择。")
+                raise HTTPException(409 if outcome.data["reason"] == "stale" else 422, outcome.text)
+            for context in family(owner):
+                if context is not origin:
+                    refresh_memory(context)
+            return {**memory_view(owner), "message": outcome.text}
+
+    @app.put("/api/memory/facts/{fact_id}/pin")
+    async def pin_memory_fact(fact_id: str, body: MemoryPin, request: Request):
+        owner = memory_owner(request, require_epoch=True)
+        async with every_lock(owner):
+            check_grant(owner, body.expected_generation)
+            try:
+                changed = owner.runtime.store.memory.set_pinned(
+                    owner.user_id, fact_id, body.pinned, body.expected_generation
+                )
+            except StaleMemoryError as exc:
+                raise HTTPException(409, "记忆设置已变化，请重新读取。") from exc
+            if not changed:
+                raise HTTPException(404, "找不到可置顶的有效记忆。")
+            for context in family(owner):
+                refresh_memory(context)
+            return memory_view(owner)
 
     @app.put("/api/memory/settings")
     async def change_memory(body: MemorySettingsInput, request: Request):

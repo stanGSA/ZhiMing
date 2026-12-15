@@ -343,6 +343,8 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         )
         session.state["systems"] = session.state.get("systems") or args.systems
         spread = session.state.get("selected_spread") or args.requested_spread or spread
+        if not spread and "tarot" in (session.state.get("systems") or ()):
+            spread = session.preferences.get("tarot.spread")
         session.state["requested_spread"] = spread
         result = {"reading_id": reading_id, "question": args.question, "requested_spread": spread}
         result["systems"] = session.state.get("systems")

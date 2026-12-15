@@ -63,6 +63,8 @@ class Guard:
             "submit_reading",
             "patch_reading",
             "get_profile",
+            "remember",
+            "forget_memory",
             "ask_user",
         }:
             return (

@@ -5,20 +5,21 @@ import secrets
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_CALENDAR_TZ = "Asia/Shanghai"
 
 
 class RawInput(TypedDict):
-    """One consented message. Sequence is the position in this session's user_messages."""
+    """One consented message, ordered even when two inputs have the same timestamp."""
 
     message_id: str
     text: str
     created_at: str
     sequence: int
     generation: int
+    message_index: NotRequired[int]
 
 
 def valid_timezone(name: Any) -> bool:
@@ -53,6 +54,9 @@ class Session:
     user_messages: list[str] = field(default_factory=list)
     # Long-term memory evidence stays in the parent only, outside model-visible state.
     raw_inputs: list[RawInput] = field(default_factory=list, repr=False)
+    input_sequence: int = 0
+    # Defaults for this account, separate from persistent calculation settings.
+    core_facts: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     # Controlled by the caller, outside reading state so restoring a draw cannot reset it.
     allow_history_recall: bool = True
     default_seed: int | None = None
@@ -79,6 +83,11 @@ class Session:
         "本轮尚未完成。计算已完成则请使用 submit_reading 提交带有效引用的结果；"
         "资料或地点需要确认则必须使用 ask_user 追问结束本轮。"
     )
+
+    @property
+    def preferences(self) -> dict[str, str]:
+        """Only settings needed by calculation tools, never the user's free text."""
+        return {k: v for k, v in self.core_facts if k == "tarot.spread"}
 
     def spawn(
         self,
@@ -149,6 +158,14 @@ class Session:
         self.user_messages.append(text)
         self.messages.append({"role": "user", "content": text})
         self.state["asked_this_turn"] = False
+        if source := self.capture_input(raw_input, memory_generation):
+            source["message_index"] = len(self.user_messages) - 1
+
+    def capture_input(
+        self, raw_input: str | None, memory_generation: int | None
+    ) -> RawInput | None:
+        """Capture a chat or standalone management input independently of model history."""
+        self.input_sequence += 1
         # Never fall back to text: it may include application instructions, form fields,
         # safety messages or generated prompts. Only the authenticated caller opts in.
         if (
@@ -164,10 +181,12 @@ class Session:
                     "message_id": uuid.uuid4().hex,
                     "text": raw_input,
                     "created_at": created_at.astimezone(UTC).isoformat(),
-                    "sequence": len(self.user_messages),
+                    "sequence": self.input_sequence,
                     "generation": memory_generation,
                 }
             )
+            return self.raw_inputs[-1]
+        return None
 
     def choose_picks(self, picks: tuple[int, ...] | None) -> None:
         """Deck positions sent with this request. A new reading takes them at start_reading; a
