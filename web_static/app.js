@@ -1076,7 +1076,10 @@ async function send({ message, extra = {} }, birth) {
   try {
     const next = await api("/api/chat", {
       method: "POST",
-      headers: { "X-Zhiming-Progress": progressId },
+      headers: {
+        "X-Zhiming-Progress": progressId,
+        "X-Zhiming-Session-Epoch": state.session_epoch,
+      },
       body: JSON.stringify({ message, system: SYSTEM, birth, ...extra,
         ...(followupReadingId ? { reading_id: followupReadingId } : {}) }),
     });
@@ -1114,6 +1117,7 @@ async function send({ message, extra = {} }, birth) {
     toast(error.message);
     if (isQuotaExhausted) notifyQuotaExhausted();
     page.onSendFailed?.();
+    if (error.code === "session_changed") await refresh();
     await handleBirthError(error);
   } finally {
     progress.close();
@@ -1491,7 +1495,10 @@ function applyState(next, first = false, background = false, fresh = false) {
   const restarted = Boolean(state?.instance && next.instance && state.instance !== next.instance);
   if (restarted) first = true;
   if (!first && state && (next.birth_version ?? 0) < (state.birth_version ?? 0)) return;
-  if (!first && state && (next.session_revision ?? 0) < (state.session_revision ?? 0)) return;
+  // A fresh session lookup can restore the same login after the old runtime
+  // and its revision counter have expired. Ignore late action replies as usual.
+  const replaced = background && next.session_epoch && state?.session_epoch !== next.session_epoch;
+  if (!first && !replaced && state && (next.session_revision ?? 0) < (state.session_revision ?? 0)) return;
   ++localStateEpoch;
   const oldVersion = state?.birth_version;
   const preview = background && currentReading?.historical

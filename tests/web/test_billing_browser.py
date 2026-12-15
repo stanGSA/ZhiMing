@@ -153,9 +153,10 @@ def test_billing_page_modal_and_exhausted_quota_flow(billing_site, chromium):
     with page.expect_response(lambda r: r.url.endswith("/api/chat")) as resp:
         page.click("#send")
     assert resp.value.status in (200, 403)
-    expect(page.locator(".msg-error .msg-actions button")).to_have_text("立即充值额度")
+    actions = page.locator(".msg-error .msg-actions")
+    expect(actions.locator("button")).to_have_text(["立即充值额度", "申请免费额度"])
     expect(page.locator("#notice")).to_be_visible()
-    page.locator(".msg-error .msg-actions button").click()
+    actions.get_by_role("button", name="立即充值额度", exact=True).click()
     page.wait_for_url(f"{base}/billing?from=%2Fdream")
     expect(page.locator("#billing-back-btn")).to_be_visible()
     page.click("#billing-back-btn")

@@ -574,6 +574,13 @@ function renderSystem() {
     ["账号总数", number(system.accounts)],
     ["Python", system.python],
   ];
+  for (const [key, label] of [["account", "账号会话"], ["guest", "访客会话"]]) {
+    const pool = system.session_pools?.[key];
+    if (pool) facts.push([
+      label,
+      `${pool.live} / ${pool.limit} · 本次启动后回收 ${pool.evictions} 次，满额拒绝 ${pool.refusals} 次`,
+    ]);
+  }
   if (system.disk) {
     const percent = Math.round((100 * system.disk.free) / system.disk.total);
     facts.push(["数据盘可用", `${bytes(system.disk.free)} / ${bytes(system.disk.total)}（${percent}%）`]);

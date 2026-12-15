@@ -17,13 +17,14 @@ import shutil
 import sqlite3
 import time
 from collections import OrderedDict
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from datetime import date as CalendarDate
 from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -91,9 +92,39 @@ STATIC = Path(__file__).with_name("web_static")
 EVALUATION_PROGRESS = Path("reports/p1/codego-v4/web-progress.json")
 COOKIE = "zhiming_session"
 DEVICE_COOKIE = "zhiming_device"
+# Cookie and record lifetimes are independent of the much shorter runtime cache.
 MAX_IDLE = 12 * 3600
 # An account's login lasts this long after its last use; its records stay until deleted.
 ACCOUNT_IDLE = 30 * 24 * 3600
+
+
+@dataclass(frozen=True)
+class SessionPool:
+    limit: int
+    idle_s: int
+    pressure_idle_s: int
+
+    @property
+    def high_water(self):
+        return self.limit - self.limit // 8
+
+
+# Preserve the original 64-root memory budget. Each account (all browsers and
+# feature pages combined) occupies one slot, independent of the guest pool.
+GUEST_POOL = SessionPool(24, 15 * 60, 5 * 60)
+ACCOUNT_POOL = SessionPool(40, 60 * 60, 15 * 60)
+
+
+@dataclass
+class IdleSession:
+    """Small resume hints only. Never retain a runtime, transcript or credentials."""
+
+    user_id: str
+    views: dict[str, tuple[str, int]]
+    safety_pending: bool
+    touched: float
+
+
 # Each consultation has its own page; "/" is the entrance (login) page.
 PAGES = {
     "ask": "ask.html",
@@ -691,6 +722,8 @@ class BrowserSession:
     system: str = "auto"
     owner: BrowserSession | None = field(default=None, repr=False)
     contexts: dict[str, BrowserSession] = field(default_factory=dict, repr=False)
+    # Restore per-page model selection and revision lazily after idle eviction.
+    idle_views: dict[str, tuple[str, int]] = field(default_factory=dict, repr=False)
     safety_pending: bool = False
     bound_birth: BirthInfo | None = None
     birth_version: int = 0
@@ -755,6 +788,12 @@ def create_web_app(
     sessions: dict[str, BrowserSession] = {}
     # Account user id -> its root session while loaded in memory.
     accounts_live: dict[str, BrowserSession] = {}
+    # A guest has no database login. Keep its cookie binding until the existing
+    # guest lease expires. Account resumes always require a valid DB login.
+    idle_guests: dict[str, IdleSession] = {}
+    idle_accounts: dict[str, IdleSession] = {}
+    evictions = {"guest": 0, "account": 0}
+    refusals = {"guest": 0, "account": 0}
     cleanup_lock = asyncio.Lock()
     config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
     limiter = AttemptLimiter()
@@ -802,8 +841,64 @@ def create_web_app(
     def keys_of(root_session):
         return [key for key, value in sessions.items() if value is root_session]
 
-    async def purge_expired(adopt: bool = False):
+    def pool_roots(pool):
+        if pool is ACCOUNT_POOL:
+            return list(accounts_live.values())
+        return [s for s in sessions.values() if s.account is None]
+
+    def require_slot(pool):
+        # Admission and insertion are synchronous on the event loop. No other
+        # request can consume the same last slot while a runtime is built.
+        if len(pool_roots(pool)) >= pool.limit:
+            refusals["account" if pool is ACCOUNT_POOL else "guest"] += 1
+            raise HTTPException(
+                503,
+                {"code": "busy", "message": "当前会话过多，请稍后再试。"},
+                headers={"Retry-After": "60"},
+            )
+
+    def in_use(session):
+        return (
+            session.birth_lock.locked()
+            or bool(session.active_birth_requests)
+            or any(c.lock.locked() or c.progress_active for c in family(session))
+        )
+
+    async def trim_pool(pool, returning):
+        roots = sorted(pool_roots(pool), key=lambda s: s.touched)
+        remaining = len(roots)
+        for session in roots:
+            idle = time.monotonic() - session.touched
+            if idle < pool.idle_s and (
+                remaining < pool.high_water or idle < pool.pressure_idle_s or session is returning
+            ):
+                continue
+            # A previous close may have yielded. Recheck ownership and every
+            # feature lock immediately before detaching this root.
+            keys = keys_of(session)
+            if not keys or in_use(session):
+                continue
+            views = session.idle_views.copy()
+            views.update({c.system: (c.provider, c.session_revision + 1) for c in family(session)})
+            resume = IdleSession(
+                session.user_id,
+                views,
+                session.safety_pending
+                or any(c.runtime.session.safety_pending for c in family(session)),
+                session.touched,
+            )
+            if session.account is None:
+                idle_guests[token_digest(keys[0])] = resume
+                evictions["guest"] += 1
+            else:
+                idle_accounts[session.user_id] = resume
+                evictions["account"] += 1
+            await release(session)
+            remaining -= 1
+
+    async def purge_expired(adopt: bool = False, returning_key: str = ""):
         async with cleanup_lock:
+            returning = sessions.get(returning_key)
             store = Store(root / config["paths"]["app_db"])
             try:
                 now = time.time()
@@ -811,9 +906,14 @@ def create_web_app(
                 if adopt:
                     # Pre-lease records exist only before the first start of this version.
                     store.adopt_web_identities(now + MAX_IDLE)
-                for user_id in store.expired_web_identities(now):
+                expired = set(store.expired_web_identities(now))
+                if expired:
+                    for digest, resume in list(idle_guests.items()):
+                        if resume.user_id in expired:
+                            idle_guests.pop(digest)
+                for user_id in expired:
                     active = [(k, s) for k, s in sessions.items() if s.user_id == user_id]
-                    if any(c.lock.locked() for _, s in active for c in family(s)):
+                    if any(in_use(s) for _, s in active):
                         continue
                     try:
                         for key, session in active:
@@ -836,18 +936,24 @@ def create_web_app(
             ended = set(accounts().purge_sessions(time.time()))
             for key in [k for k, s in sessions.items() if s.account and token_digest(k) in ended]:
                 sessions.pop(key, None)
-            for key in [k for k in extended if k not in sessions]:
+            for key in [
+                k for k, at in extended.items() if k not in sessions and time.monotonic() - at > 300
+            ]:
                 extended.pop(key)
             for root_session in list(accounts_live.values()):
-                idle = time.monotonic() - root_session.touched > MAX_IDLE
-                if (idle or not keys_of(root_session)) and not any(
-                    c.lock.locked() for c in family(root_session)
-                ):
+                if not keys_of(root_session) and not in_use(root_session):
                     await release(root_session)
+            # Keep account hints for at most the previous in-memory lifetime.
+            cutoff = time.monotonic() - MAX_IDLE
+            for user_id, resume in list(idle_accounts.items()):
+                if resume.touched <= cutoff:
+                    idle_accounts.pop(user_id)
+            await trim_pool(GUEST_POOL, returning)
+            await trim_pool(ACCOUNT_POOL, returning)
 
-    async def purge_safely():
+    async def purge_safely(key: str = ""):
         try:
-            await purge_expired()
+            await purge_expired(returning_key=key)
         except Exception:
             # A cleanup fault must not take down serving or the periodic reaper.
             logger.exception("Expired browser data cleanup failed")
@@ -862,9 +968,15 @@ def create_web_app(
         """Drop a session family's cookies from memory and close its runtimes."""
         for key in keys_of(root_session):
             sessions.pop(key, None)
+            extended.pop(key, None)
         if accounts_live.get(root_session.user_id) is root_session:
             accounts_live.pop(root_session.user_id)
         for context in family(root_session):
+            # A progress stream can be opened before a chat that never arrives.
+            # Wake its reader so it cannot keep the released family alive.
+            for queue in context.progress_streams.values():
+                if queue.empty():
+                    queue.put_nowait(None)
             try:
                 await close(context)
             except Exception:
@@ -915,6 +1027,8 @@ def create_web_app(
                 await close(context)
         sessions.clear()
         accounts_live.clear()
+        idle_guests.clear()
+        idle_accounts.clear()
         if checkpoints["task"] is not None:
             await asyncio.gather(checkpoints["task"], return_exceptions=True)
         billing_db.clear()
@@ -1046,7 +1160,8 @@ def create_web_app(
                 return problem(403, "origin_rejected", "请从知命页面发起请求。")
             if request.headers.get("x-zhiming-client") != "web":
                 return problem(403, "client_rejected", "请求来源无效，请从知命页面操作。")
-        await purge_safely()
+        key = request.cookies.get(COOKIE, "")
+        await purge_safely(key)
         try:
             response = await call_next(request)
         except Exception:
@@ -1062,20 +1177,31 @@ def create_web_app(
                 "服务出现意外错误，请稍后重试；若反复出现，请附上错误编号反馈。",
                 request_id=request.state.request_id,
             )
-        key = request.cookies.get(COOKIE, "")
         session = sessions.get(key)
+        account_access = getattr(request.state, "account_access", False)
         if session is not None:
-            touch(session)
-            if session.account:
-                keep_login(key)
-            response.set_cookie(
-                COOKIE,
-                key,
-                httponly=True,
-                secure=public_origin is not None,
-                samesite="strict",
-                max_age=ACCOUNT_IDLE if session.account else MAX_IDLE,
-            )
+            # A background admin poll or static file renews the login/guest
+            # lease, but should not pin a consultation runtime indefinitely.
+            touch(session, runtime_used=getattr(request.state, "runtime_used", False))
+            account_access = session.account is not None
+        if account_access:
+            keep_login(key)
+        elif session is None:
+            resume = idle_guests.get(token_digest(key))
+            if not resume:
+                return response
+            # Reading the login page also extends a guest lease, even without
+            # a consultation runtime. Never overwrite a new login cookie.
+            with closing(Store(root / config["paths"]["app_db"])) as store:
+                store.touch_web_identity(resume.user_id, time.time() + MAX_IDLE)
+        response.set_cookie(
+            COOKIE,
+            key,
+            httponly=True,
+            secure=public_origin is not None,
+            samesite="strict",
+            max_age=ACCOUNT_IDLE if account_access else MAX_IDLE,
+        )
         return response
 
     @app.exception_handler(StarletteHTTPException)
@@ -1181,8 +1307,9 @@ def create_web_app(
             logger.exception("Could not start browser runtime")
             raise HTTPException(503, "服务暂时无法启动，请检查本地模型配置与知识库。") from exc
 
-    def touch(session):
-        session.touched = time.monotonic()
+    def touch(session, *, runtime_used=True):
+        if runtime_used:
+            session.touched = time.monotonic()
         if session.account is None:
             # Guests are cleared after an idle period; accounts keep their records.
             session.runtime.store.touch_web_identity(session.user_id, time.time() + MAX_IDLE)
@@ -1195,21 +1322,44 @@ def create_web_app(
         if system == "auto":
             return root_session
         if system not in root_session.contexts:
+            provider, revision = root_session.idle_views.get(system, (root_session.provider, 0))
             context = BrowserSession(
                 root_session.user_id,
-                build(root_session.user_id, root_session.provider),
-                root_session.provider,
+                build(root_session.user_id, provider),
+                provider,
                 system=system,
                 owner=root_session,
+                session_revision=revision,
             )
+            context.runtime.session.safety_pending = root_session.safety_pending
             attach_progress(context)
             root_session.contexts[system] = context
         return root_session.contexts[system]
 
+    def load_root(user_id, provider, resume=None):
+        revision = 0
+        if resume:
+            provider, revision = resume.views["auto"]
+        session = BrowserSession(user_id, build(user_id, provider), provider)
+        if resume:
+            session.idle_views = resume.views
+            session.session_revision = revision
+            session.safety_pending = session.runtime.session.safety_pending = resume.safety_pending
+        attach_progress(session)
+        restore_birth(session)
+        return session
+
     def resolve(key: str, provider: str = "configured"):
-        """The root session for a cookie: in memory, or an account login kept in the database."""
+        """Restore guest bindings in this process or verify an account login in SQLite."""
         session = sessions.get(key)
         if session is not None or not key or len(key) > 128:
+            return session
+        digest = token_digest(key)
+        if guest := idle_guests.get(digest):
+            require_slot(GUEST_POOL)
+            session = load_root(guest.user_id, "demo", guest)
+            idle_guests.pop(digest)
+            sessions[key] = session
             return session
         user_id = accounts().session_user(key, time.time())
         account = accounts().get(user_id) if user_id else None
@@ -1217,12 +1367,10 @@ def create_web_app(
             return None
         session = accounts_live.get(user_id)
         if session is None:
-            if len(live_roots()) >= 64:
-                raise HTTPException(503, {"code": "busy", "message": "当前会话过多，请稍后再试。"})
-            session = BrowserSession(user_id, build(user_id, provider), provider)
+            require_slot(ACCOUNT_POOL)
+            session = load_root(user_id, provider, idle_accounts.get(user_id))
             session.account = public_account(account)
-            attach_progress(session)
-            restore_birth(session)
+            idle_accounts.pop(user_id, None)
             accounts_live[user_id] = session
         sessions[key] = session
         return session
@@ -1343,6 +1491,7 @@ def create_web_app(
                     "message": "会话已过期。访客请刷新页面重新开始；账号用户请重新登录，云端记录不受影响。",
                 },
             )
+        request.state.runtime_used = True
         touch(session)
         require_model_account(session, session.provider)
         selected = system or request.query_params.get("system", "auto")
@@ -1604,8 +1753,7 @@ def create_web_app(
     ):
         session = resolve(request.cookies.get(COOKIE, ""), provider)
         if session is None:
-            if len(live_roots()) >= 64:
-                raise HTTPException(503, {"code": "busy", "message": "当前会话过多，请稍后再试。"})
+            require_slot(GUEST_POOL)
             key = secrets.token_urlsafe(32)
             user_id = "web-" + secrets.token_hex(16)
             provider = "demo"
@@ -1620,6 +1768,7 @@ def create_web_app(
                 samesite="strict",
                 max_age=MAX_IDLE,
             )
+        request.state.runtime_used = True
         touch(session)
         return state(context_for(session, system))
 
@@ -1688,6 +1837,15 @@ def create_web_app(
     @app.post("/api/chat")
     async def chat(body: ChatInput, request: Request):
         session = get_session(request, body.system)
+        epoch = request.headers.get("x-zhiming-session-epoch")
+        if epoch and epoch != session.runtime.session.id:
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_changed",
+                    "message": "对话已更新，问题尚未发送。请核对当前对话后重新发送。",
+                },
+            )
         owner = session.owner or session
         available(session)
         async with session.lock:
@@ -1970,8 +2128,8 @@ def create_web_app(
                         "system": body.system,
                     }
                 )
-                session.touched = time.monotonic()
             finally:
+                owner.touched = time.monotonic()
                 if uses_birth:
                     async with owner.birth_lock:
                         owner.active_birth_requests.discard(session.system)
@@ -2271,8 +2429,11 @@ def create_web_app(
 
     def idle_guest(request: Request):
         """The browser's guest session, checked to be free before its records move."""
-        current = sessions.get(request.cookies.get(COOKIE, ""))
-        if current is None or current.account is not None:
+        key = request.cookies.get(COOKIE, "")
+        current = sessions.get(key)
+        if current is None:
+            return idle_guests.get(token_digest(key))
+        if current.account is not None:
             return None
         for context in family(current):
             if context.lock.locked():
@@ -2296,16 +2457,21 @@ def create_web_app(
         keep their originals and durably queue any unremovable copies for cleanup."""
         if guest is None:
             return {"readings": 0, "adopted_birth": False}
+        if isinstance(guest, IdleSession):
+            # Registration and import must work even if the guest pool is full.
+            with closing(Store(root / config["paths"]["app_db"])) as store:
+                return move_records(store, guest.user_id, user_id, keep)
+        return move_records(guest.runtime.store, guest.user_id, user_id, keep)
+
+    def move_records(store, guest_id, user_id, keep):
         if not keep:
-            try:
-                # Traces go first; the records are only deleted once they are gone.
-                guest.runtime.forget(compact=False)
-            except OSError as exc:
-                raise records_not_removed() from exc
+            if not remove_trace_dir(guest_id):
+                raise records_not_removed()
+            store.forget(guest_id, compact=False)
             checkpoint_later()
             return {"readings": 0, "adopted_birth": False}
         try:
-            copies = copy_traces(guest.runtime.store, guest.user_id, user_id)
+            copies = copy_traces(store, guest_id, user_id)
         except OSError as exc:
             raise HTTPException(
                 503,
@@ -2315,16 +2481,14 @@ def create_web_app(
                 },
             ) from exc
         try:
-            moved = guest.runtime.store.merge_user(
-                guest.user_id, user_id, same_birth, trace_copies=copies
-            )
+            moved = store.merge_user(guest_id, user_id, same_birth, trace_copies=copies)
         except Exception:
-            discard_trace_copies(guest.runtime.store, guest.user_id, user_id)
+            discard_trace_copies(store, guest_id, user_id)
             raise
-        if not remove_trace_dir(guest.user_id):
+        if not remove_trace_dir(guest_id):
             # Something is left in the guest's trace directory: an expired lease makes the
             # regular guest cleanup remove it, instead of leaving it behind for good.
-            guest.runtime.store.touch_web_identity(guest.user_id, time.time())
+            store.touch_web_identity(guest_id, time.time())
         checkpoint_later()
         live = accounts_live.get(user_id)
         if live is not None and moved["adopted_birth"]:
@@ -2425,11 +2589,28 @@ def create_web_app(
         )
         return response
 
+    async def replace_identity(key, guest):
+        if isinstance(guest, IdleSession):
+            idle_guests.pop(token_digest(key))
+        elif guest is not None:
+            await release(guest)
+        elif key:
+            await end_login(key)
+
     @app.get("/api/account")
     async def account_info(request: Request):
         """Who this browser is, without creating a session."""
         key = request.cookies.get(COOKIE, "")
         current = sessions.get(key)
+        if guest := idle_guests.get(token_digest(key)):
+            with closing(Store(root / config["paths"]["app_db"])) as store:
+                _, total = store.reading_page(guest.user_id, limit=1)
+                birth = store.get_web_birth(guest.user_id)
+            return {
+                "account": None,
+                "guest": {"readings": total, "birth": bool(birth and birth[0].get("date"))},
+                "registration_free_tokens": accounts().registration_allowance(),
+            }
         if current is None:
             user_id = accounts().session_user(key, time.time()) if key else None
             account = accounts().get(user_id) if user_id else None
@@ -2486,18 +2667,13 @@ def create_web_app(
         guest = idle_guest(request)
         account = accounts().create(email, password_hash, pair_hash=pair, registered_at=time.time())
         key = request.cookies.get(COOKIE, "")
-        previous = sessions.get(key)
         try:
             moved = hand_over(guest, account["user_id"], body.keep_guest_records)
         except BaseException:
             # Nothing moved: remove the new, empty account so the email can be used again.
             accounts().undo_registration(account["user_id"])
             raise
-        if guest is not None:
-            await release(guest)
-        if key and (previous is None or previous.account is not None):
-            # Replace any login this browser held, loaded or only stored.
-            await end_login(key)
+        await replace_identity(key, guest)
         return signed_in(account, moved, status=201)
 
     @app.post("/api/account/login")
@@ -2518,20 +2694,15 @@ def create_web_app(
         account = found[0]
         guest = idle_guest(request)
         key = request.cookies.get(COOKIE, "")
-        previous = sessions.get(key)
         moved = hand_over(guest, account["user_id"], body.keep_guest_records)
-        if guest is not None:
-            await release(guest)
-        if key and (previous is None or previous.account is not None):
-            # Replace any login this browser held, loaded or only stored.
-            await end_login(key)
+        await replace_identity(key, guest)
         return signed_in(account, moved)
 
     @app.post("/api/account/logout")
     async def sign_out(request: Request):
         key = request.cookies.get(COOKIE, "")
         current = sessions.get(key)
-        if current is not None and current.account is None:
+        if (current is not None and current.account is None) or token_digest(key) in idle_guests:
             raise HTTPException(400, {"code": "not_signed_in", "message": "当前是访客身份。"})
         if key:
             await end_login(key)
@@ -2965,6 +3136,7 @@ def create_web_app(
 
     async def drop_logins(user_id, ended):
         """After an administrator ends an account's logins, forget them in memory too."""
+        idle_accounts.pop(user_id, None)
         for key in [k for k, s in sessions.items() if s.account and token_digest(k) in ended]:
             sessions.pop(key, None)
             extended.pop(key, None)
@@ -2974,9 +3146,28 @@ def create_web_app(
                 await release(current)
 
     def current_account(request: Request):
+        # The console must remain accessible when both consultation pools are full.
         key = request.cookies.get(COOKIE, "")
-        session = resolve(key) if key else None
-        return session if session is not None and session.account else None
+        user_id = accounts().session_user(key, time.time()) if key and len(key) <= 128 else None
+        account = accounts().get(user_id) if user_id else None
+        if not account:
+            return None
+        request.state.account_access = True
+        return SimpleNamespace(user_id=user_id, account=account)
+
+    def session_stats():
+        pools = {}
+        for name, pool in (("guest", GUEST_POOL), ("account", ACCOUNT_POOL)):
+            pools[name] = {
+                "live": len(pool_roots(pool)),
+                "limit": pool.limit,
+                "high_water": pool.high_water,
+                "idle_s": pool.idle_s,
+                "pressure_idle_s": pool.pressure_idle_s,
+                "evictions": evictions[name],
+                "refusals": refusals[name],
+            }
+        return {"live_sessions": len(live_roots()), "session_pools": pools}
 
     install_admin(
         app,
@@ -2997,7 +3188,7 @@ def create_web_app(
                 "instance": instance,
                 "started_at": started,
                 "uptime_s": round(time.time() - started),
-                "live_sessions": len(live_roots()),
+                **session_stats(),
             },
         ),
     )

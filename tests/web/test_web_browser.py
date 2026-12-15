@@ -6,6 +6,7 @@ import json
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -590,6 +591,31 @@ def test_an_expired_login_says_so_and_offers_to_sign_in_again(site, chromium):
     page.wait_for_url(f"{base}/login?tab=account&next=%2Fask")
     expect(page.locator("#panel-account")).to_be_visible()
     context.close()
+
+
+def test_idle_page_keeps_draft_and_asks_before_sending_to_new_session(site, chromium, monkeypatch):
+    base, _ = site
+    page = chromium.new_page()
+    page.goto(f"{base}/dream?provider=demo")
+    expect(page.locator("#connection")).to_have_text("离线演示")
+    draft = "我梦见自己走过一座很长的桥"
+    page.fill("#message", draft)
+    # The next click crosses the runtime idle deadline while the tab stays open.
+    monkeypatch.setattr(
+        "web.time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + 901)
+    )
+    with (
+        page.expect_response(lambda r: "/api/session?" in r.url),
+        page.expect_response(lambda r: r.url.endswith("/api/chat")) as first,
+    ):
+        page.click("#send")
+    assert first.value.status == 409
+    expect(page.locator("#toast")).to_contain_text("问题尚未发送")
+    expect(page.locator("#message")).to_have_value(draft)
+    with page.expect_response(lambda r: r.url.endswith("/api/chat")) as retry:
+        page.click("#send")
+    assert retry.value.status == 200
+    page.close()
 
 
 def test_a_failing_service_is_explained_in_plain_words(site, chromium):
