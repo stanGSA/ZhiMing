@@ -6,6 +6,7 @@ import json
 import socket
 import threading
 import time
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,12 +18,19 @@ uvicorn = pytest.importorskip("uvicorn")
 
 from app import create_runtime  # noqa: E402
 from harness.models import ModelResponse, ToolCall  # noqa: E402
+from memory.accounts import AccountStore  # noqa: E402
 from tests.conftest import ScriptedModel  # noqa: E402
-from web import create_web_app  # noqa: E402
+from web import COOKIE, create_web_app  # noqa: E402
 
 
 @pytest.fixture
 def site(project):
+    with serve(project) as running:
+        yield running
+
+
+@contextmanager
+def serve(project, **options):
     runtimes = []
 
     def factory(**kwargs):
@@ -35,7 +43,7 @@ def site(project):
         port = probe.getsockname()[1]
     server = uvicorn.Server(
         uvicorn.Config(
-            create_web_app(root=project, runtime_factory=factory),
+            create_web_app(root=project, runtime_factory=factory, **options),
             host="127.0.0.1",
             port=port,
             log_level="warning",
@@ -48,9 +56,11 @@ def site(project):
         if time.monotonic() > deadline or not thread.is_alive():
             pytest.fail("网页服务未能启动")
         time.sleep(0.05)
-    yield f"http://127.0.0.1:{port}", runtimes
-    server.should_exit = True
-    thread.join(10)
+    try:
+        yield f"http://127.0.0.1:{port}", runtimes
+    finally:
+        server.should_exit = True
+        thread.join(10)
 
 
 @pytest.fixture
@@ -62,6 +72,72 @@ def chromium():
             pytest.skip(f"Chromium 不可用：{error}")
         yield chromium
         chromium.close()
+
+
+def test_admin_session_capacity(project, chromium, monkeypatch):
+    import web
+
+    now = time.monotonic()
+    monkeypatch.setattr(web, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+    with closing(AccountStore(project / "data/app.db")) as store:
+        uid = store.create("admin@example.com", "unused")["user_id"]
+        token = store.open_session(uid, time.time(), time.time() + 3600)
+    with serve(project, admin_ids=[uid]) as (base, _):
+        page = chromium.new_page(viewport={"width": 375, "height": 850}, color_scheme="dark")
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        guest = chromium.new_context()
+        assert guest.request.get(f"{base}/api/session").ok
+        page.context.add_cookies([{"url": base, "name": COOKIE, "value": token}])
+        page.goto(f"{base}/admin#capacity")
+        expect(page.locator("#pool-guest")).to_contain_text("1 / 24")
+        expect(page.locator("#reclaim-guest")).to_be_disabled()
+        page.locator(".adm-policy summary").click()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        limit = page.locator("[name=guest_limit]")
+        limit.fill("25")
+        expect(page.locator("#pool-save")).to_be_disabled()
+        limit.fill("18")
+        with page.expect_response("**/api/admin/overview"):
+            page.locator("#refresh").click()
+        expect(limit).to_have_value("18")
+        page.locator("[name=guest_pressure_idle_minutes]").fill("16")
+        page.locator("#pool-save").click()
+        expect(page.locator("#pool-error")).to_be_visible()
+        page.locator("[name=guest_pressure_idle_minutes]").fill("2")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        page.locator("#pool-save").click()
+        expect(page.locator("#pool-guest")).to_contain_text("1 / 24")
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.locator("#pool-save").click()
+        expect(page.locator("#pool-guest")).to_contain_text("1 / 18")
+        now += 120
+        page.locator("#refresh").click()
+        page.locator("#reclaim-guest").click()
+        expect(page.locator("#pool-result")).to_contain_text("已回收 1 个访客会话")
+        expect(page.locator("#pool-guest")).to_contain_text("0 / 18")
+        limit.fill("19")
+        saved = page.request.post(
+            f"{base}/api/admin/session-pools/reset",
+            data={"revision": 1},
+            headers={"X-Zhiming-Client": "web"},
+        )
+        assert saved.ok
+        page.locator("#refresh").click()
+        expect(page.locator("#pool-budget")).to_contain_text("策略已更新")
+        expect(limit).to_have_value("19")
+        expect(page.locator("#pool-save")).to_be_disabled()
+        page.locator("#pool-discard").click()
+        expect(limit).to_have_value("24")
+        limit.fill("20")
+        page.locator("#pool-save").click()
+        expect(page.locator("#pool-guest")).to_contain_text("0 / 20")
+        page.locator("#pool-reset").click()
+        expect(limit).to_have_value("24")
+        expect(page.locator("#audit-rows")).to_contain_text("会话上限 20 → 24")
+        assert not errors
+        guest.close()
+        page.close()
 
 
 def open_tarot(chromium, base, reduced_motion=True):

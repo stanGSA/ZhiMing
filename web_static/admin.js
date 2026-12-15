@@ -24,6 +24,9 @@ const SETTINGS = [
   ["auto_resume_min", "自动暂停后自动恢复（分钟）", "0 表示须管理员手动恢复", "int"],
 ];
 const ACTIONS = {
+  update_sessions: "调整会话策略",
+  reset_sessions: "恢复默认会话策略",
+  reclaim_sessions: "手动回收会话",
   update_settings: "修改费用设置",
   reset_settings: "恢复默认设置",
   pause_models: "暂停模型调用",
@@ -237,6 +240,188 @@ function renderTiles() {
   );
 }
 
+// ---------- session capacity ----------
+
+const POOLS = { guest: "访客", account: "注册用户" };
+const POOL_FIELDS = {
+  limit: "会话上限",
+  idle_minutes: "常规（分钟）",
+  pressure_idle_minutes: "高负载（分钟）",
+};
+const poolForm = $("#pool-form");
+let draftRevision = null;
+let savingPools = false;
+
+function initPools(capacity) {
+  for (const [key, label] of Object.entries(POOLS)) {
+    const card = node("article", "adm-tile");
+    const summary = node("div", "adm-pool-summary");
+    summary.id = `pool-${key}`;
+    const actions = node("div", "adm-pool-actions");
+    const count = node("span");
+    count.id = `reclaimable-${key}`;
+    const button = node("button", "btn btn-ghost", "回收空闲会话");
+    button.type = "button";
+    button.id = `reclaim-${key}`;
+    button.setAttribute("aria-label", `回收${label}空闲会话`);
+    button.addEventListener("click", () => reclaimPool(key));
+    actions.append(count, button);
+    card.append(summary, actions);
+    $("#pool-cards").append(card);
+
+    const group = node("fieldset");
+    group.append(node("legend", "", label));
+    for (const [field, title] of Object.entries(POOL_FIELDS)) {
+      const wrap = node("label", "field");
+      const input = node("input");
+      input.type = "number";
+      input.name = `${key}_${field}`;
+      input.min = "1";
+      input.max = String(field === "limit" ? capacity - 1 : 720);
+      input.required = true;
+      wrap.append(node("span", "", title), input);
+      group.append(wrap);
+    }
+    $("#pool-fields").append(group);
+  }
+}
+
+function renderPools() {
+  const { session_pools: pools, session_policy: policy, live_sessions: live } = data.system;
+  if (!policy) return;
+  if (!$("#pool-guest")) initPools(policy.capacity);
+  const total = pools.guest.limit + pools.account.limit;
+  $("#capacity-meta").textContent = `当前占用 ${live} 个 · 已分配 ${total} / ${policy.capacity} 个名额 · 模型并发另计`;
+  const alerts = [];
+  for (const [key, label] of Object.entries(POOLS)) {
+    const p = pools[key];
+    const full = !p.available;
+    const high = p.live >= p.high_water;
+    const recent = p.last_refused_at && data.site.generated_at - p.last_refused_at < 300;
+    const level = full ? "critical" : high || recent ? "warning" : "ok";
+    const status = p.live > p.limit ? "超出新上限" : full ? "暂无空位" : high ? "高负载" : recent ? "近期有拒绝" : "正常";
+    if (full) alerts.push(`${label}暂无空位，已有会话可继续使用。`);
+    else if (recent) alerts.push(`${label}近 5 分钟内出现过容量不足，目前已恢复接入。`);
+    const summary = $(`#pool-${key}`);
+    const head = node("div", "adm-tile-head");
+    head.append(node("h3", "", label + "会话"), badge(level, status));
+    const value = node("div", "adm-pool-value");
+    value.append(node("strong", "", `${p.live} / ${p.limit}`), node("span", "", `剩余 ${p.available} · 处理中 ${p.busy}`));
+    const meter = node("progress", `adm-pool-meter adm-${level}`);
+    meter.setAttribute("aria-label", `${label}会话占用`);
+    meter.max = p.limit;
+    meter.value = Math.min(p.limit, p.live);
+    const whenRefused = p.last_refused_at ? ` · 最近拒绝 ${when(p.last_refused_at)}` : "";
+    summary.replaceChildren(
+      head, value, meter,
+      node("p", "adm-tile-detail", `空闲 ${p.idle_s / 60} 分钟回收 · 占用达 ${p.high_water} 个时缩短至 ${p.pressure_idle_s / 60} 分钟`),
+      node("p", "adm-tile-detail", `已回收 ${number(p.evictions)} 次 · 满额拒绝 ${number(p.refusals)} 次${whenRefused}`),
+    );
+    $(`#reclaimable-${key}`).textContent = `可回收 ${p.reclaimable} 个`;
+    $(`#reclaim-${key}`).disabled = savingPools || !p.reclaimable;
+    if (draftRevision === null) {
+      for (const [field, value] of Object.entries({
+        limit: p.limit, idle_minutes: p.idle_s / 60, pressure_idle_minutes: p.pressure_idle_s / 60,
+      })) poolForm.elements[`${key}_${field}`].value = value;
+    }
+  }
+  showError(alerts.join(" "), "#capacity-alert");
+  updatePoolDraft();
+}
+
+function poolValues(key) {
+  return Object.fromEntries(Object.keys(POOL_FIELDS).map((field) => [
+    field, poolForm.elements[`${key}_${field}`].valueAsNumber,
+  ]));
+}
+
+function updatePoolDraft() {
+  const { capacity, revision } = data.system.session_policy;
+  const total = poolValues("guest").limit + poolValues("account").limit;
+  const stale = draftRevision !== null && draftRevision !== revision;
+  const over = total > capacity;
+  const budget = $("#pool-budget");
+  budget.textContent = stale ? "策略已更新，请放弃修改后重新编辑" : `分配合计 ${Number.isFinite(total) ? total : "—"} / ${capacity}`;
+  budget.className = stale || over ? "adm-critical" : "adm-hint";
+  $("#pool-save").disabled = savingPools || stale || draftRevision === null || over;
+  $("#pool-discard").disabled = savingPools || draftRevision === null;
+  $("#pool-reset").disabled = savingPools || stale;
+}
+
+poolForm.addEventListener("input", () => {
+  draftRevision ??= data.system.session_policy.revision;
+  $("#pool-result").textContent = "";
+  showError("", "#pool-error");
+  updatePoolDraft();
+});
+$("#pool-discard").addEventListener("click", () => {
+  draftRevision = null;
+  showError("", "#pool-error");
+  renderPools();
+});
+
+function describePolicy(policy) {
+  return Object.entries(POOLS).map(([key, label]) => {
+    const p = policy[key];
+    return `${label}上限 ${p.limit}，常规空闲 ${p.idle_minutes} 分钟，高负载空闲 ${p.pressure_idle_minutes} 分钟`;
+  }).join("\n");
+}
+
+poolForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if ($("#pool-save").disabled) return;
+  const values = { guest: poolValues("guest"), account: poolValues("account") };
+  for (const [key, label] of Object.entries(POOLS)) {
+    if (values[key].pressure_idle_minutes > values[key].idle_minutes) {
+      showError(`${label}的高负载空闲时间不能超过常规空闲时间。`, "#pool-error");
+      return;
+    }
+  }
+  if (confirm(`保存后立即生效，符合新条件的空闲会话可能被回收。\n${describePolicy(values)}`)) {
+    changePools("", { revision: draftRevision, ...values });
+  }
+});
+$("#pool-reset").addEventListener("click", () => {
+  const policy = data.system.session_policy;
+  if (confirm(`恢复以下默认策略并放弃未保存的修改？\n${describePolicy(policy.defaults)}`)) {
+    changePools("/reset", { revision: policy.revision });
+  }
+});
+
+function reclaimPool(key) {
+  const pool = data.system.session_pools[key];
+  if (confirm(`回收空闲至少 ${pool.pressure_idle_s / 60} 分钟的${POOLS[key]}会话？当前预计 ${pool.reclaimable} 个。\n将重新检查空闲时间，跳过处理中的会话。未保存的对话上下文会清除。`)) {
+    changePools("/reclaim", { pool: key, revision: data.system.session_policy.revision });
+  }
+}
+
+async function changePools(path, body) {
+  if (savingPools) return;
+  savingPools = true;
+  for (const field of poolForm.querySelectorAll("fieldset")) field.disabled = true;
+  renderPools();
+  showError("", "#pool-error");
+  $("#pool-result").textContent = "正在处理…";
+  try {
+    const result = await call("/api/admin/session-pools" + path, {
+      method: path ? "POST" : "PUT", body: JSON.stringify(body),
+    });
+    if (!body.pool) draftRevision = null;
+    Object.assign(data.system, result);
+    $("#pool-result").textContent = body.pool
+      ? `已回收 ${result.reclaimed} 个${POOLS[body.pool]}会话。`
+      : path ? "已恢复默认会话策略。" : "会话策略已生效。";
+  } catch (error) {
+    $("#pool-result").textContent = "";
+    showError(error.message, "#pool-error");
+  } finally {
+    savingPools = false;
+    for (const field of poolForm.querySelectorAll("fieldset")) field.disabled = false;
+    renderPools();
+    await load();
+  }
+}
+
 // ---------- checks and events ----------
 
 function renderChecks() {
@@ -430,7 +615,7 @@ $("#settings-form").addEventListener("submit", async (event) => {
 });
 
 $("#settings-reset").addEventListener("click", async () => {
-  if (!confirm("清除管理台保存的全部覆盖值，恢复为 config.yaml 中的默认设置？")) return;
+  if (!confirm("将费用控制恢复为 config.yaml 中的默认设置？会话策略保持不变。")) return;
   try {
     await call("/api/admin/settings/reset", { method: "POST" });
     await load(true);
@@ -565,6 +750,22 @@ $("#accounts-next").addEventListener("click", () => {
 
 // ---------- system ----------
 
+function auditDetail({ action, detail }) {
+  if (action === "update_sessions" || action === "reset_sessions") {
+    return Object.entries(POOLS).map(([key, label]) => {
+      const before = detail.before[key], after = detail.after[key];
+      const changes = Object.keys(POOL_FIELDS)
+        .filter((field) => before[field] !== after[field])
+        .map((field) => `${POOL_FIELDS[field]} ${before[field]} → ${after[field]}`);
+      return changes.length ? `${label} · ${changes.join("，")}` : "";
+    }).filter(Boolean).join(" / ") || "生效值未变";
+  }
+  if (action === "reclaim_sessions") {
+    return `${POOLS[detail.pool]} · 空闲至少 ${detail.idle_minutes} 分钟 · 回收 ${detail.reclaimed} 个`;
+  }
+  return Object.entries(detail).map(([key, value]) => `${key}=${value}`).join("，");
+}
+
 function renderSystem() {
   const system = data.system;
   const facts = [
@@ -574,13 +775,6 @@ function renderSystem() {
     ["账号总数", number(system.accounts)],
     ["Python", system.python],
   ];
-  for (const [key, label] of [["account", "账号会话"], ["guest", "访客会话"]]) {
-    const pool = system.session_pools?.[key];
-    if (pool) facts.push([
-      label,
-      `${pool.live} / ${pool.limit} · 本次启动后回收 ${pool.evictions} 次，满额拒绝 ${pool.refusals} 次`,
-    ]);
-  }
   if (system.disk) {
     const percent = Math.round((100 * system.disk.free) / system.disk.total);
     facts.push(["数据盘可用", `${bytes(system.disk.free)} / ${bytes(system.disk.total)}（${percent}%）`]);
@@ -604,9 +798,7 @@ function renderSystem() {
   rows.replaceChildren();
   for (const entry of data.audit) {
     const row = node("tr");
-    const detail = Object.entries(entry.detail)
-      .map(([key, value]) => `${key}=${value}`)
-      .join("，");
+    const detail = auditDetail(entry);
     row.append(
       node("td", "", when(entry.at)),
       node("td", "", entry.admin),
@@ -624,16 +816,22 @@ function renderSystem() {
   }
 }
 
+let overviewRequest = 0;
 async function load(force = false) {
+  const request = ++overviewRequest;
   try {
-    data = await call("/api/admin/overview");
+    const overview = await call("/api/admin/overview");
+    if (request !== overviewRequest) return;
+    data = overview;
   } catch (error) {
+    if (request !== overviewRequest) return;
     showError(error.message);
     return;
   }
   showError("");
   $("#meta").textContent = `已登录管理员 ${data.admin} · 更新于 ${when(data.site.generated_at)}`;
   renderTiles();
+  renderPools();
   renderChecks();
   renderUsage();
   renderControls(force);

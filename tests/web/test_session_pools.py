@@ -15,6 +15,15 @@ from memory.store import Store
 from tests.web.test_accounts import BIRTH, client_for, guest_with_records, login, register
 
 TOKEN = "session-pool-test-" * 3
+POLICY = "/api/admin/session-pools"
+
+
+def settings(guest=20, account=44, revision=0):
+    return {
+        "revision": revision,
+        "guest": {"limit": guest, "idle_minutes": 8, "pressure_idle_minutes": 2},
+        "account": {"limit": account, "idle_minutes": 30, "pressure_idle_minutes": 10},
+    }
 
 
 @pytest.fixture
@@ -58,8 +67,120 @@ async def pools(project, monkeypatch):
             return result.json()["process"]["session_pools"]
 
         yield SimpleNamespace(
-            browser=browser, advance=advance, runtimes=runtimes, stats=stats, admin=admin
+            browser=browser,
+            advance=advance,
+            runtimes=runtimes,
+            stats=stats,
+            admin=admin,
+            admin_id=admin_id,
+            token=token,
         )
+
+
+async def test_admin_only_validates_whole_policy_and_rejects_stale_actions(pools):
+    browser = await pools.browser()
+    reclaim = {"revision": 0, "pool": "guest"}
+    for signed_in in (False, True):
+        if signed_in:
+            assert (await register(browser)).status_code == 201
+        assert (await browser.put(POLICY, json=settings())).status_code == 404
+        assert (await browser.post(POLICY + "/reset", json={})).status_code == 404
+        assert (await browser.post(POLICY + "/reclaim", json=reclaim)).status_code == 404
+    admin = pools.admin
+    denied = await admin.put(POLICY, json=settings(), headers={"Origin": "https://other.test"})
+    assert denied.status_code == 403
+    for invalid in (
+        settings(22, 43),
+        settings(0),
+        settings(True),
+        settings("20"),
+        {**settings(), "extra": 1},
+        *(
+            {**settings(), "guest": {**settings()["guest"], **edit}}
+            for edit in (
+                {"idle_minutes": 721},
+                {"pressure_idle_minutes": 0},
+                {"pressure_idle_minutes": 9},
+            )
+        ),
+    ):
+        assert (await admin.put(POLICY, json=invalid)).status_code == 422
+    assert (
+        await admin.post(POLICY + "/reclaim", json={**reclaim, "pool": "all"})
+    ).status_code == 422
+    assert (await pools.stats())["guest"]["limit"] == 24
+    saves = await asyncio.gather(*(admin.put(POLICY, json=settings()) for _ in range(2)))
+    assert sorted(s.status_code for s in saves) == [200, 409]
+    assert (await admin.post(POLICY + "/reset", json={"revision": 0})).status_code == 409
+    assert (await admin.post(POLICY + "/reclaim", json=reclaim)).status_code == 409
+    stats = await pools.stats()
+    assert stats["guest"]["high_water"] == 18 and stats["guest"]["idle_s"] == 480
+    assert stats["account"]["limit"] == 44 and stats["account"]["pressure_idle_s"] == 600
+
+
+async def test_policy_survives_restart_and_reset_is_audited(pools, project):
+    assert (await pools.admin.put(POLICY, json=settings())).status_code == 200
+    app = web.create_web_app(root=project, admin_ids=[pools.admin_id])
+    async with app.router.lifespan_context(app), client_for(app) as admin:
+        admin.cookies.set(web.COOKIE, pools.token, domain="testserver.local")
+        system = (await admin.get("/api/admin/overview")).json()["system"]
+        assert system["session_pools"]["guest"]["limit"] == 20
+        assert system["session_policy"]["revision"] == 1
+        reset = await admin.post(POLICY + "/reset", json={"revision": 1})
+        assert reset.json()["session_policy"]["revision"] == 2
+        assert reset.json()["session_pools"]["account"]["limit"] == 40
+        audit = (await admin.get("/api/admin/overview")).json()["audit"]
+        assert [a["action"] for a in audit[:2]] == ["reset_sessions", "update_sessions"]
+        assert audit[0]["detail"]["before"]["guest"]["limit"] == 20
+        assert audit[1]["admin"] == "ops@example.com"
+
+
+async def test_reallocation_never_exceeds_total_or_interrupts_live_roots(pools, monkeypatch):
+    # Scale the physical cap down to exercise the transition with four runtimes.
+    monkeypatch.setattr(web, "SESSION_CAPACITY", 4)
+    assert (await pools.admin.put(POLICY, json=settings(3, 1))).status_code == 200
+    guests = [await pools.browser() for _ in range(3)]
+    epochs = [(await guest.get("/api/session")).json()["session_epoch"] for guest in guests]
+    assert (await pools.admin.put(POLICY, json=settings(1, 3, 1))).status_code == 200
+    for guest, epoch in zip(guests, epochs, strict=True):
+        assert (await guest.get("/api/session")).json()["session_epoch"] == epoch
+    first, second = await pools.browser(), await pools.browser()
+    assert (await register(first)).status_code == 201
+    assert (await first.get("/api/session")).status_code == 200
+    assert (await register(second, "other@example.com")).status_code == 201
+    assert (await second.get("/api/session")).status_code == 503
+    stats = await pools.stats()
+    assert stats["guest"]["live"] == 3 and stats["guest"]["available"] == 0
+    assert stats["account"]["available"] == 0 and stats["account"]["last_refused_at"]
+    pools.advance(120)
+    assert (await second.get("/api/session")).status_code == 200
+    assert (await pools.stats())["guest"]["evictions"] == 3
+
+
+async def test_manual_reclaim_uses_saved_threshold_and_preserves_records(pools):
+    guest, account, recent = [await pools.browser() for _ in range(3)]
+    assert (await pools.admin.put(POLICY, json=settings())).status_code == 200
+    reading = await guest_with_records(guest)
+    assert (await register(account)).status_code == 201
+    old = (await account.get("/api/session")).json()
+    pools.advance(119)
+    assert (await pools.stats())["guest"]["reclaimable"] == 0
+    await recent.get("/api/session")
+    pools.advance(1)
+    assert (await pools.stats())["guest"]["reclaimable"] == 1
+    action = {"pool": "guest", "revision": 1}
+    result = (await pools.admin.post(POLICY + "/reclaim", json=action)).json()
+    assert result["reclaimed"] == 1 and result["session_pools"]["guest"]["live"] == 1
+    assert (await account.get("/api/session")).json()["session_epoch"] == old["session_epoch"]
+    assert (await guest.get("/api/session")).json()["history"][0]["reading_id"] == reading
+    pools.advance(600)
+    action["pool"] = "account"
+    assert (await pools.admin.post(POLICY + "/reclaim", json=action)).json()["reclaimed"] == 1
+    resumed = (await account.get("/api/session")).json()
+    assert resumed["account"] and resumed["session_epoch"] != old["session_epoch"]
+    audit = (await pools.admin.get("/api/admin/overview")).json()["audit"]
+    assert audit[0]["action"] == "reclaim_sessions"
+    assert audit[0]["detail"] == {"pool": "account", "reclaimed": 1, "idle_minutes": 10}
 
 
 async def test_default_limits_with_44_guest_identities_and_five_new_accounts(pools, project):
@@ -295,7 +416,12 @@ async def test_locked_child_protects_entire_family_under_pressure_and_timeout(po
         for delay in (301, 600):
             pools.advance(delay)
             assert (await other.get("/api/session")).status_code == 503
-            assert (await pools.stats())["guest"]["evictions"] == 0
+            stats = (await pools.stats())["guest"]
+            assert stats["busy"] == 1 and stats["reclaimable"] == stats["evictions"] == 0
+            result = await pools.admin.post(
+                POLICY + "/reclaim", json={"pool": "guest", "revision": 0}
+            )
+            assert result.json()["reclaimed"] == 0
     finally:
         release.set()
         done = await pending

@@ -7,8 +7,8 @@
     <title>知命 · 管理台</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
-    <link rel="stylesheet" href="/static/theme-admin.css?v=20261202r2" />
-    <script src="/static/admin.js?v=20261202r2" defer></script>
+    <link rel="stylesheet" href="/static/theme-admin.css?v=20261216r1" />
+    <script src="/static/admin.js?v=20261216r1" defer></script>
   </head>
   <body data-page="admin">
     <header class="zm-header">
@@ -19,6 +19,7 @@
         </a>
         <nav class="zm-nav" aria-label="管理台分区">
           <a href="#status">状态</a>
+          <a href="#capacity">会话容量</a>
           <a href="#checks">监控告警</a>
           <a href="#usage">用量</a>
           <a href="#controls">费用控制</a>
@@ -47,6 +48,31 @@
       <section id="status" aria-labelledby="status-title">
         <h2 id="status-title" class="adm-visually-hidden">状态</h2>
         <div class="adm-tiles" id="tiles"></div>
+      </section>
+
+      <section id="capacity" class="adm-section" aria-labelledby="capacity-title">
+        <div class="adm-section-head">
+          <h2 id="capacity-title">会话容量监控与管控</h2>
+          <p class="adm-hint" id="capacity-meta">正在读取会话状态…</p>
+        </div>
+        <p class="adm-error" id="capacity-alert" role="alert" hidden></p>
+        <div class="adm-pools" id="pool-cards"></div>
+        <p class="adm-hint">同一账号在多个设备上合计占 1 个会话。回收会清除未保存的对话上下文，保留登录和已保存记录，跳过处理中的会话。回收、拒绝次数从本次服务启动起累计。</p>
+        <details class="adm-policy">
+          <summary>调整容量与空闲回收时间</summary>
+          <form id="pool-form" class="adm-form">
+            <div id="pool-fields" class="adm-pools"></div>
+            <p class="adm-hint">达到高负载阈值后，系统优先回收空闲最久的会话。手动回收使用已生效的高负载空闲时间。降低上限后，超额期间暂停该类新会话，直至有空位。</p>
+            <div class="adm-inline">
+              <button type="submit" class="btn btn-primary" id="pool-save" disabled>保存策略</button>
+              <button type="button" class="btn btn-ghost" id="pool-discard" disabled>放弃修改</button>
+              <button type="button" class="btn btn-ghost" id="pool-reset" disabled>恢复默认策略</button>
+              <output id="pool-budget"></output>
+            </div>
+          </form>
+        </details>
+        <p class="adm-error" id="pool-error" role="alert" hidden></p>
+        <p id="pool-result" role="status"></p>
       </section>
 
       <section id="checks" class="adm-section" aria-labelledby="checks-title">

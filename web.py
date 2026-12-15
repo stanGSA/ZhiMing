@@ -77,7 +77,7 @@ from memory.billing import (
 )
 from memory.quota_requests import REWARD_TOKENS, QuotaRequests
 from memory.store import Store
-from ops.admin import AdminContext, parse_admin_ids
+from ops.admin import SESSION_CAPACITY, AdminContext, SessionSettings, parse_admin_ids
 from ops.admin import install as install_admin
 from ops.probe import ProbeService
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
@@ -107,6 +107,13 @@ class SessionPool:
     @property
     def high_water(self):
         return self.limit - self.limit // 8
+
+    def settings(self):
+        return {
+            "limit": self.limit,
+            "idle_minutes": self.idle_s // 60,
+            "pressure_idle_minutes": self.pressure_idle_s // 60,
+        }
 
 
 # Preserve the original 64-root memory budget. Each account (all browsers and
@@ -794,6 +801,7 @@ def create_web_app(
     idle_accounts: dict[str, IdleSession] = {}
     evictions = {"guest": 0, "account": 0}
     refusals = {"guest": 0, "account": 0}
+    last_refused_at = {"guest": None, "account": None}
     cleanup_lock = asyncio.Lock()
     config = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
     limiter = AttemptLimiter()
@@ -841,16 +849,42 @@ def create_web_app(
     def keys_of(root_session):
         return [key for key, value in sessions.items() if value is root_session]
 
-    def pool_roots(pool):
-        if pool is ACCOUNT_POOL:
+    def default_pools():
+        return {"guest": GUEST_POOL, "account": ACCOUNT_POOL}
+
+    @lru_cache(maxsize=1)
+    def session_policy():
+        # Local to this app's single worker. Invalidate only after the audit and
+        # settings transaction commits. A reset keeps the revision across restarts.
+        record = accounts().costs._get("session_pools") or {"revision": 0}
+        if "guest" not in record:
+            return record["revision"], None
+        settings = SessionSettings.model_validate(record)
+        return settings.revision, {
+            name: SessionPool(p.limit, p.idle_minutes * 60, p.pressure_idle_minutes * 60)
+            for name, p in (("guest", settings.guest), ("account", settings.account))
+        }
+
+    def effective_pools():
+        return session_policy()[1] or default_pools()
+
+    def pool_roots(name):
+        if name == "account":
             return list(accounts_live.values())
         return [s for s in sessions.values() if s.account is None]
 
-    def require_slot(pool):
+    def available_slots(name):
+        # A reduced pool may temporarily exceed its new limit. Its still-active
+        # sessions must not be counted as free capacity in the other pool.
+        room = effective_pools()[name].limit - len(pool_roots(name))
+        return max(0, min(room, SESSION_CAPACITY - len(live_roots())))
+
+    def require_slot(name):
         # Admission and insertion are synchronous on the event loop. No other
         # request can consume the same last slot while a runtime is built.
-        if len(pool_roots(pool)) >= pool.limit:
-            refusals["account" if pool is ACCOUNT_POOL else "guest"] += 1
+        if not available_slots(name):
+            refusals[name] += 1
+            last_refused_at[name] = time.time()
             raise HTTPException(
                 503,
                 {"code": "busy", "message": "当前会话过多，请稍后再试。"},
@@ -864,13 +898,16 @@ def create_web_app(
             or any(c.lock.locked() or c.progress_active for c in family(session))
         )
 
-    async def trim_pool(pool, returning):
-        roots = sorted(pool_roots(pool), key=lambda s: s.touched)
+    async def trim_pool(name, returning=None, *, manual=False):
+        pool = effective_pools()[name]
+        roots = sorted(pool_roots(name), key=lambda s: s.touched)
         remaining = len(roots)
         for session in roots:
             idle = time.monotonic() - session.touched
             if idle < pool.idle_s and (
-                remaining < pool.high_water or idle < pool.pressure_idle_s or session is returning
+                (not manual and remaining < pool.high_water)
+                or idle < pool.pressure_idle_s
+                or session is returning
             ):
                 continue
             # A previous close may have yielded. Recheck ownership and every
@@ -889,12 +926,51 @@ def create_web_app(
             )
             if session.account is None:
                 idle_guests[token_digest(keys[0])] = resume
-                evictions["guest"] += 1
             else:
                 idle_accounts[session.user_id] = resume
-                evictions["account"] += 1
+            evictions[name] += 1
             await release(session)
             remaining -= 1
+        return len(roots) - remaining
+
+    def check_revision(revision):
+        if revision != session_policy()[0]:
+            raise HTTPException(
+                409, {"code": "stale_policy", "message": "会话策略已变更，请重新载入后再操作。"}
+            )
+
+    async def configure_sessions(admin, revision, settings):
+        async with cleanup_lock:
+            check_revision(revision)
+            store = accounts()
+            record = settings.model_dump() if settings else {}
+            record["revision"] = revision + 1
+            change = {
+                "before": {k: p.settings() for k, p in effective_pools().items()},
+                "after": record
+                if settings
+                else {k: p.settings() for k, p in default_pools().items()},
+            }
+            with store.db:
+                store.costs._put("session_pools", record)
+                store.costs.audit(
+                    admin, "update_sessions" if settings else "reset_sessions", change
+                )
+            session_policy.cache_clear()
+            return session_stats()
+
+    async def reclaim_sessions(admin, body):
+        async with cleanup_lock:
+            check_revision(body.revision)
+            count = await trim_pool(body.pool, manual=True)
+            detail = {
+                "pool": body.pool,
+                "idle_minutes": effective_pools()[body.pool].pressure_idle_s // 60,
+                "reclaimed": count,
+            }
+            with accounts().db:
+                accounts().costs.audit(admin, "reclaim_sessions", detail)
+            return {"reclaimed": count, **session_stats()}
 
     async def purge_expired(adopt: bool = False, returning_key: str = ""):
         async with cleanup_lock:
@@ -948,8 +1024,8 @@ def create_web_app(
             for user_id, resume in list(idle_accounts.items()):
                 if resume.touched <= cutoff:
                     idle_accounts.pop(user_id)
-            await trim_pool(GUEST_POOL, returning)
-            await trim_pool(ACCOUNT_POOL, returning)
+            await trim_pool("guest", returning)
+            await trim_pool("account", returning)
 
     async def purge_safely(key: str = ""):
         try:
@@ -1356,7 +1432,7 @@ def create_web_app(
             return session
         digest = token_digest(key)
         if guest := idle_guests.get(digest):
-            require_slot(GUEST_POOL)
+            require_slot("guest")
             session = load_root(guest.user_id, "demo", guest)
             idle_guests.pop(digest)
             sessions[key] = session
@@ -1367,7 +1443,7 @@ def create_web_app(
             return None
         session = accounts_live.get(user_id)
         if session is None:
-            require_slot(ACCOUNT_POOL)
+            require_slot("account")
             session = load_root(user_id, provider, idle_accounts.get(user_id))
             session.account = public_account(account)
             idle_accounts.pop(user_id, None)
@@ -1753,7 +1829,7 @@ def create_web_app(
     ):
         session = resolve(request.cookies.get(COOKIE, ""), provider)
         if session is None:
-            require_slot(GUEST_POOL)
+            require_slot("guest")
             key = secrets.token_urlsafe(32)
             user_id = "web-" + secrets.token_hex(16)
             provider = "demo"
@@ -3157,17 +3233,36 @@ def create_web_app(
 
     def session_stats():
         pools = {}
-        for name, pool in (("guest", GUEST_POOL), ("account", ACCOUNT_POOL)):
+        now = time.monotonic()
+        for name, pool in effective_pools().items():
+            roots = pool_roots(name)
+            busy = sum(in_use(s) for s in roots)
             pools[name] = {
-                "live": len(pool_roots(pool)),
+                "live": len(roots),
+                "busy": busy,
+                "available": available_slots(name),
+                "reclaimable": sum(
+                    1
+                    for s in roots
+                    if now - s.touched >= pool.pressure_idle_s and not in_use(s) and keys_of(s)
+                ),
                 "limit": pool.limit,
                 "high_water": pool.high_water,
                 "idle_s": pool.idle_s,
                 "pressure_idle_s": pool.pressure_idle_s,
                 "evictions": evictions[name],
                 "refusals": refusals[name],
+                "last_refused_at": last_refused_at[name],
             }
-        return {"live_sessions": len(live_roots()), "session_pools": pools}
+        return {
+            "live_sessions": len(live_roots()),
+            "session_pools": pools,
+            "session_policy": {
+                "revision": session_policy()[0],
+                "capacity": SESSION_CAPACITY,
+                "defaults": {k: p.settings() for k, p in default_pools().items()},
+            },
+        }
 
     install_admin(
         app,
@@ -3176,6 +3271,8 @@ def create_web_app(
             quota_requests=quota_requests,
             current=current_account,
             drop_logins=drop_logins,
+            configure_sessions=configure_sessions,
+            reclaim_sessions=reclaim_sessions,
             gate=gate,
             probe=probe,
             afdian=afdian,

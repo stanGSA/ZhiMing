@@ -25,9 +25,17 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 
 from harness.metering import ConcurrencyGate
 from memory.accounts import AccountStore, username_key
@@ -80,6 +88,42 @@ class ProbeInterval(BaseModel):
     minutes: int = Field(ge=0, le=10080)
 
 
+SESSION_CAPACITY = 64
+
+
+class PoolSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    limit: int = Field(ge=1, lt=SESSION_CAPACITY)
+    idle_minutes: int = Field(ge=1, le=720)
+    pressure_idle_minutes: int = Field(ge=1, le=720)
+
+    @model_validator(mode="after")
+    def check_idle(self):
+        if self.pressure_idle_minutes > self.idle_minutes:
+            raise ValueError("高负载回收时间不能超过常规回收时间。")
+        return self
+
+
+class SessionRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=0)
+
+
+class SessionSettings(SessionRevision):
+    guest: PoolSettings
+    account: PoolSettings
+
+    @model_validator(mode="after")
+    def check_capacity(self):
+        if self.guest.limit + self.account.limit > SESSION_CAPACITY:
+            raise ValueError(f"会话总上限不能超过 {SESSION_CAPACITY}。")
+        return self
+
+
+class SessionReclaim(SessionRevision):
+    pool: Literal["guest", "account"]
+
+
 class BindAfdianOrder(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account: str = Field(min_length=1, max_length=254)
@@ -100,6 +144,8 @@ class AdminContext:
     release_file: Path | None
     data_dir: Path
     stats: Callable[[], dict]
+    configure_sessions: Callable[[str, int, SessionSettings | None], Awaitable[dict]]
+    reclaim_sessions: Callable[[str, SessionReclaim], Awaitable[dict]]
     probe: object = None
     afdian: object = None
 
@@ -289,6 +335,22 @@ def install(app: FastAPI, ctx: AdminContext) -> None:
                 "release": read_json(ctx.release_file, 64 * 1024),
             },
         }
+
+    # A sync dependency would move the app's SQLite connection to a worker thread.
+    async def require_admin(request: Request) -> str:
+        return admin_of(request)
+
+    @app.put("/api/admin/session-pools")
+    async def update_sessions(body: SessionSettings, admin: str = Depends(require_admin)):
+        return await ctx.configure_sessions(admin, body.revision, body)
+
+    @app.post("/api/admin/session-pools/reset")
+    async def reset_sessions(body: SessionRevision, admin: str = Depends(require_admin)):
+        return await ctx.configure_sessions(admin, body.revision, None)
+
+    @app.post("/api/admin/session-pools/reclaim")
+    async def reclaim_sessions(body: SessionReclaim, admin: str = Depends(require_admin)):
+        return await ctx.reclaim_sessions(admin, body)
 
     @app.put("/api/admin/settings")
     async def update_settings(
