@@ -10,6 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/stanGSA/ZhiMing)](https://github.com/stanGSA/ZhiMing/releases)
 [![MCP Server](https://img.shields.io/badge/MCP-10_Deterministic_Tools-0f766e)](#use-as-an-mcp-server-claude-desktop)
 [![Live Demo](https://img.shields.io/badge/Live_Demo-zhiming.mom-c9a66b)](https://zhiming.mom)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-0088CC?logo=discourse&logoColor=white)](https://linux.do/)
 
 > **Live Demo (zero install — real-time BaZi & Natal Chart calculation + offline Tarot demo):** [https://zhiming.mom](https://zhiming.mom)
 > Want to self-host a zero-API-key offline sandbox via Docker (local, Render/Koyeb, or HF Spaces PRO)? See [`deploy/hf-space/`](deploy/hf-space/README.md).
