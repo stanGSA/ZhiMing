@@ -38,12 +38,7 @@ from harness.registry import Registry
 from harness.session import Session
 from harness.trace import Tracer
 from knowledge.kb import KnowledgeBase
-from memory.claims import parse_claim
-from memory.consolidate import finish_session
-from memory.recall import DISABLED, History, trace_history
-from memory.render import MEMORY_NOTE, core_note
 from memory.store import Store
-from memory.tools import MemoryTools
 from plugins.astro import AstroPlugin
 from plugins.bazi import BaziPlugin
 from plugins.daily import DailyPlugin
@@ -65,7 +60,6 @@ class Runtime:
     max_steps: int
     token_budget: int
     safety_config: dict
-    memory_tools: MemoryTools | None = None
     mode: str = "single"
     specialist_model: object | None = None
     request_timeout_s: float | None = None
@@ -149,74 +143,13 @@ class Runtime:
             return TurnOutcome(status="crisis_support", text=text, data={"safety": {"flag": True}})
         return None
 
-    async def memory_command(
-        self, raw_input: str | None, generation: int | None, *, correction_id: str | None = None
-    ) -> TurnOutcome | None:
-        """Resolve explicit requests before composing a reading, including in offline mode."""
-        if not raw_input or self.memory_tools is None:
-            return None
-        claim = parse_claim(raw_input)
-        if claim is None:
-            return None
-        if generation is None or not self.session.allow_history_recall:
-            return TurnOutcome(
-                status="memory",
-                text="长期记忆未开启。你可以在「我的记忆」中查看设置。",
-                data={"op": "REJECT", "reason": "disabled"},
-            )
-        self.session.refresh_calendar(self.clock())
-        outcome = await self.memory_tools.execute(
-            self.session,
-            self.registry,
-            self.tracer,
-            raw_input,
-            generation,
-            claim,
-            correction_id=correction_id,
-        )
-        if outcome.data["op"] != "REJECT":
-            self.refresh_memory(include_recent=True)
-        return outcome
-
-    async def turn(
-        self,
-        message: str,
-        *,
-        safety_checked: bool = False,
-        raw_input: str | None = None,
-        memory_generation: int | None = None,
-    ) -> TurnOutcome:
-        """Receive an optional original input and the server-verified generation at capture."""
-        if (
-            self.session.raw_inputs
-            and self.session.raw_inputs[-1]["generation"] != memory_generation
-        ):
-            self.session.raw_inputs.clear()
+    async def turn(self, message: str, *, safety_checked: bool = False) -> TurnOutcome:
+        """safety_checked: the caller already ran safety_response on the user's own words."""
         self.compact_history()
         # Safety first: nothing about the calendar or profile may delay a crisis response.
-        safety = None if safety_checked else await self.safety_response(raw_input or message)
+        safety = None if safety_checked else await self.safety_response(message)
         if safety is not None:
             return safety
-        if not safety_checked:
-            command = await self.memory_command(raw_input, memory_generation)
-            if command is not None:
-                return command
-        pending = self.session.history_pending
-        if self.memory_tools:
-            self.refresh_memory(
-                include_recent=memory_generation is not None
-                and self.store.memory.enabled(self.session.user_id)
-            )
-        else:
-            self.session.history.clear(self.session)
-        self.session.history.begin(
-            self.session,
-            raw_input or message.split("\n我选择的牌阵为：")[0],
-            memory_generation,
-            pending,
-        )
-        if self.session.history_intent and not self.session.history.enabled(self.session):
-            return TurnOutcome(status="text", text=DISABLED)
         self.session.refresh_calendar(self.clock())
         # One budget per user request, shared by the orchestrator and every specialist. The
         # wall-clock deadline guards multi-agent fan-out only; single mode keeps week 1-3 limits.
@@ -234,8 +167,6 @@ class Runtime:
             self.tracer,
             self.max_steps,
             self.token_budget,
-            raw_input=raw_input,
-            memory_generation=memory_generation,
             admission=self.mode == "multi",
             repair_steps=2 if self.max_steps >= 6 else 0,
         )
@@ -255,64 +186,22 @@ class Runtime:
                 "本轮达到请求时限，请稍后继续或缩小问题范围。",
             )
 
-    def refresh_memory(self, *, include_recent: bool) -> None:
-        """Refresh core preferences. Only a new reading may trigger automatic retrieval."""
-        session = self.session
-        session.history.clear(session)
-        session.allow_history_recall = include_recent
-        if not include_recent:
-            session.raw_inputs.clear()
-            session.memory_records.clear()
-        facts = (
-            self.store.memory.active_facts(session.user_id)
-            if include_recent and self.memory_tools
-            else []
-        )
-        session.messages[:] = [
-            message
-            for message in session.messages
-            if not (
-                message["role"] == "system"
-                and str(message.get("content", "")).startswith(MEMORY_NOTE)
-            )
-        ]
-        note, session.core_facts = core_note(session.profile, [], facts)
-        session.messages.insert(2, {"role": "system", "content": note})
-
-    def finish_conversation(self, *, online: bool = False) -> bool:
-        """Normal end only. An unbound local CLI or a guest has no account grant."""
-        if not self.memory_tools:
-            return False
-        queued = finish_session(self.store.memory, self.session, online=online)
-        self.session.raw_inputs.clear()
-        self.session.memory_records.clear()
-        return queued
-
     def forget(self, compact: bool = True) -> None:
         # Traces first: if they cannot be removed, the records are still there to retry.
         directory = self.tracer.user_dir(self.session.user_id).resolve()
         if directory.is_relative_to(self.tracer.root.resolve()) and directory.exists():
             shutil.rmtree(directory)
         self.store.forget(self.session.user_id, compact=compact)
-        self.session.history.clear(self.session)
         self.session.profile = {"version": 0}
         self.session.messages = [{"role": "system", "content": self.system_prompt}]
         self.session.state.clear()
         self.session.cache.clear()
         self.session.user_messages.clear()
-        self.session.raw_inputs.clear()
-        self.session.memory_records.clear()
-        self.session.core_facts = ()
-        if self.session.user_id.startswith("acct-"):
-            self.session.allow_history_recall = False
         self.session.total_tokens = 0
         self.session.birth_binding = None
         self.session.pinned_reading_id = None
 
     def close(self):
-        self.session.history.clear(self.session)
-        self.session.raw_inputs.clear()
-        self.session.memory_records.clear()
         self.kb.close()
         self.store.close()
 
@@ -325,6 +214,16 @@ class Runtime:
             close = getattr(model, "close", None)
             if close is not None:
                 await close()
+
+
+MEMORY_NOTE = "画像与最近记录："
+
+
+def memory_note(profile: dict, recent_readings: list[dict]) -> str:
+    """The system note that gives the model the profile and the latest readings."""
+    return MEMORY_NOTE + json.dumps(
+        {"profile": profile, "recent_readings": recent_readings}, ensure_ascii=False
+    )
 
 
 def build_model(
@@ -351,14 +250,6 @@ def build_model(
             options.update(provider=provider, **settings)
         return adapter(model_name, config["llm"].get("timeout_s", 30), **options)
     raise ValueError("provider 必须是 demo、deepseek、openai 或 anthropic")
-
-
-def build_memory_writer(root: Path, config: dict):
-    """A separate client without the orchestrator's messages, tools or callbacks."""
-    load_dotenv(root / ".env")
-    models = config.get("models") or {}
-    name = models.get("memory_writer") or models.get("orchestrator") or config["llm"].get("model")
-    return build_model(config["llm"]["provider"], name, config, None, "memory_writer")
 
 
 def create_runtime(
@@ -418,15 +309,12 @@ def create_runtime(
     kb = KnowledgeBase(root / config["kb"]["path"])
     store = Store(root / config["paths"]["app_db"])
     session = Session(user_id=user_id, default_seed=seed, profile=store.get_profile(user_id))
-    session.history = History(store, session)
-    session.text_validators.append(session.history.check_text)
-    session.text_accepted = session.history.accepted
-    session.context_valid = session.history.valid
-    session.tool_gate = session.history.gate
+    recent = store.recent_readings(user_id)
     system_prompt = MULTI_SYSTEM_PROMPT if mode == "multi" else SYSTEM_PROMPT
     session.messages.append({"role": "system", "content": system_prompt})
     clock = clock or (lambda: datetime.now(UTC))
     session.refresh_calendar(clock())
+    session.messages.append({"role": "system", "content": memory_note(session.profile, recent)})
     registry = Registry()
     plugins = [
         TarotPlugin(kb),
@@ -460,20 +348,10 @@ def create_runtime(
         lookup = next(tool for tool in shared if tool.name == "lookup_meaning")
         specialists = build_specialists(plugins, lookup)
         tools.append(ConsultService(specialists, specialist_model, tracer, config["limits"]).tool())
-    if user_id.startswith("acct-"):
-        tools.extend(session.history.tools())
-        # A rejected call can repeat the recalled text in arbitrary arguments.
-        for tool in tools:
-            if tool.trace_view is None:
-                tool.trace_view = trace_history
     for tool in tools:
         registry.register(tool)
     install(registry)
-    memory_tools = MemoryTools(store.memory) if user_id.startswith("acct-") else None
-    if memory_tools:
-        for tool in memory_tools.tools():
-            registry.register(tool)
-    runtime = Runtime(
+    return Runtime(
         session,
         registry,
         model,
@@ -483,7 +361,6 @@ def create_runtime(
         config["limits"]["orchestrator_max_steps"],
         config["limits"]["request_token_budget"],
         config.get("safety", {}),
-        memory_tools=memory_tools,
         mode=mode,
         specialist_model=specialist_model,
         request_timeout_s=config["limits"].get("request_timeout_s"),
@@ -491,6 +368,3 @@ def create_runtime(
         reviewer_model=reviewer_model if reviewing else None,
         clock=clock,
     )
-    # The web layer checks account consent. CLI and guests retain read_reading.
-    runtime.refresh_memory(include_recent=not user_id.startswith("acct-"))
-    return runtime

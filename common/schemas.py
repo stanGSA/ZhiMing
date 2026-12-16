@@ -15,7 +15,7 @@ class StartInput(StrictInput):
     question: str = Field(min_length=1, max_length=2000)
     parent_reading_id: str | None = Field(
         default=None,
-        description="可选：回访时关联本人旧记录编号。对比事实须另用peek_reading。",
+        description="可选：跨会话回访或更正时，关联的本用户历史记录编号（来自最近记录或read_reading）",
     )
 
 
@@ -126,11 +126,6 @@ class Section(StrictInput):
 
 
 class Reading(StrictInput):
-    memory_refs: list[str] = Field(
-        default_factory=list,
-        max_length=50,
-        description="可省略，按正文方括号引用自动汇总。若填写，须与正文一致，如 M1.tarot:pos1。不可填记录ID。",
-    )
     verdict: (
         Literal[
             "favorable",
@@ -184,7 +179,6 @@ class SectionPatch(StrictInput):
 
 
 class PatchReadingInput(StrictInput):
-    memory_refs: list[str] | None = Field(default=None, max_length=50)
     verdict: (
         Literal[
             "favorable",

@@ -74,6 +74,27 @@ def database(project):
     return Store(project / "data/app.db")
 
 
+def test_register_after_memory_rollback(tmp_path):
+    """Databases opened by the archived version have three extra account columns."""
+    store = AccountStore(tmp_path / "app.db")
+    try:
+        store.db.executescript("""
+            ALTER TABLE accounts ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE accounts ADD COLUMN memory_consent_version TEXT;
+            ALTER TABLE accounts ADD COLUMN memory_generation INTEGER NOT NULL DEFAULT 0;
+        """)
+        user = store.create(EMAIL, hash_password(PASSWORD))
+        assert store.get(user["user_id"])["email"] == EMAIL
+        row = store.db.execute(
+            "SELECT memory_enabled, memory_consent_version, memory_generation "
+            "FROM accounts WHERE user_id=?",
+            (user["user_id"],),
+        ).fetchone()
+        assert tuple(row) == (0, None, 0)
+    finally:
+        store.close()
+
+
 def test_passwords_are_salted_scrypt_hashes():
     first, second = hash_password(PASSWORD), hash_password(PASSWORD)
     assert first.startswith("scrypt$") and first != second
@@ -767,3 +788,56 @@ async def test_legacy_fuzzy_birth_almanac_persists_resolved_time_consistently(
         assert store.get_resolved_birth(user_id)["resolved_time"] == "23:30"
     finally:
         store.close()
+
+
+async def test_private_record_actions_require_current_session_epoch(site):
+    first, app, _ = site
+    assert (await register(first)).is_success
+    stale = (await first.get("/api/session?system=tarot")).json()["session_epoch"]
+    async with client_for(app) as second:
+        assert (await register(second, "second@example.org")).is_success
+        reading_id = await guest_with_records(second)
+        state = (await second.get("/api/session?system=tarot")).json()
+        epoch = state["session_epoch"]
+        header = "X-Zhiming-Session-Epoch"
+        for method, path in [
+            ("GET", "/api/export"),
+            ("DELETE", "/api/readings"),
+            ("DELETE", f"/api/readings/{reading_id}"),
+            ("DELETE", "/api/session"),
+        ]:
+            for headers in ({}, {header: ""}, {header: stale}):
+                response = await second.request(method, path, headers=headers)
+                assert response.status_code == 409
+                assert response.json()["detail"]["code"] == "session_changed"
+                assert "content-disposition" not in response.headers
+                assert "second@example.org" not in response.text
+        current = (await second.get("/api/session?system=tarot")).json()
+        assert current["history"] == state["history"]
+        assert [item["reading_id"] for item in current["history"]] == [reading_id]
+        exported = await second.get("/api/export", headers={header: epoch})
+        assert exported.status_code == 200
+        assert exported.json()["account"]["email"] == "second@example.org"
+
+        await second.post("/api/new", json={"system": "tarot"})
+        assert (await second.get("/api/export", headers={header: epoch})).status_code == 409
+
+
+async def test_followup_must_belong_to_reading_owner(site):
+    first, app, runtimes = site
+    assert (await register(first)).is_success
+    reading_id = await guest_with_records(first)
+    async with client_for(app) as second:
+        assert (await register(second, "second@example.org")).is_success
+        await second.get("/api/session")
+        runtime = runtimes[-1]
+        runtime.session.state["active_reading_id"] = reading_id
+        runtime.session.user_messages.append("合成追问")
+        with pytest.raises(ValueError, match="记录不属于当前用户"):
+            runtime.store.save_response(runtime.session, {})
+        assert (
+            runtime.store.db.execute(
+                "SELECT COUNT(*) FROM reading_responses WHERE reading_id=?", (reading_id,)
+            ).fetchone()[0]
+            == 0
+        )

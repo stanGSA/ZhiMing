@@ -6,7 +6,6 @@ import json
 import socket
 import threading
 import time
-from contextlib import closing
 
 import pytest
 
@@ -17,9 +16,7 @@ uvicorn = pytest.importorskip("uvicorn")
 
 from app import create_runtime  # noqa: E402
 from harness.models import ModelResponse, ToolCall  # noqa: E402
-from memory.store import Store  # noqa: E402
 from tests.conftest import ScriptedModel  # noqa: E402
-from tests.test_memory_storage import add_fact  # noqa: E402
 from web import create_web_app  # noqa: E402
 
 
@@ -533,66 +530,6 @@ def register_from_entrance(page, base, email):
     expect(page.locator("#account-button")).to_have_text(email.lower())
 
 
-def test_long_term_memory_is_opt_in_and_clear_preserves_readings(site, chromium):
-    base, runtimes = site
-    page, _ = open_tarot(chromium, base)
-    page.click("#account-button")
-    expect(page.locator("#account-memory")).to_have_count(0)
-    page.keyboard.press("Escape")
-    register_from_entrance(page, base, "memory@example.com")
-    page.click("#account-button")
-    page.click("#account-memory summary")
-    controls = page.locator("#account-memory")
-    expect(controls).to_contain_text("长期记忆已关闭")
-    controls.get_by_role("button", name="同意并开启").click()
-    expect(controls).to_contain_text("长期记忆已开启")
-    page.keyboard.press("Escape")
-    answered(page, lambda: draw(page, "工作变化", 1, 2, 3))
-    assert runtimes[-1].session.raw_inputs[-1]["text"] == "工作变化"
-    page.reload()
-    expect(page.locator("#account-button")).to_have_text("memory@example.com")
-    page.click("#account-button")
-    page.click("#account-memory summary")
-    controls.get_by_role("button", name="停用并保留").click()
-    expect(controls).to_contain_text("长期记忆已关闭")
-    assert not runtimes[-1].session.raw_inputs
-    controls.get_by_role("button", name="同意并开启").click()
-    expect(controls).to_contain_text("长期记忆已开启")
-    controls.get_by_role("button", name="关闭并清空").click()
-    page.locator("#confirm-dialog button[value=cancel]").click()
-    expect(controls).to_contain_text("长期记忆已开启")
-    controls.get_by_role("button", name="关闭并清空").click()
-    page.locator("#confirm-dialog button[value=confirm]").click()
-    expect(controls).to_contain_text("长期记忆已关闭")
-    page.keyboard.press("Escape")
-    expect(page.locator("#history-list .history-item")).to_have_count(1)
-    page.close()
-
-
-def test_memory_management_exports_and_deletes_retained_data_on_mobile(site, chromium, project):
-    base, runtimes = site
-    page = chromium.new_page(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
-    register_from_entrance(page, base, "retained@example.com")
-    # Phase one has no writer. Seed a retained record through an independent connection.
-    with closing(Store(project / "data/app.db")) as store:
-        add_fact(store, runtimes[-1].session.user_id, "sample")
-    page.click("#account-button")
-    page.click("#account-memory summary")
-    controls = page.locator("#account-memory")
-    expect(controls).to_contain_text("长期记忆已关闭 · 1 条记忆")
-    expect(controls).to_contain_text("synthetic evidence")
-    assert controls.evaluate("el => el.scrollWidth <= el.clientWidth")
-    with page.expect_download() as download:
-        page.locator("#account-dialog a[download]").click()
-    exported = json.loads(download.value.path().read_text(encoding="utf-8"))
-    assert exported["memory"]["facts"][0]["fact_id"] == "sample"
-    controls.get_by_role("button", name="删除这条记忆").click()
-    page.locator("#confirm-dialog button[value=confirm]").click()
-    expect(controls).to_contain_text("长期记忆已关闭 · 0 条记忆")
-    expect(controls).not_to_contain_text("synthetic evidence")
-    page.close()
-
-
 def test_registering_keeps_the_guest_reading_and_manages_history(site, chromium):
     base, _ = site
     page, _ = open_tarot(chromium, base)
@@ -642,6 +579,7 @@ def test_an_expired_login_says_so_and_offers_to_sign_in_again(site, chromium):
     expect(page.locator("#account-button")).to_have_text("登录")
     register_from_entrance(page, base, "expired@example.com")
     page.goto(f"{base}/ask")
+    expect(page.locator("#account-button")).to_have_text("expired@example.com")
     page.click("#account-button")
     expect(page.locator("#account-dialog h2")).to_have_text("expired@example.com")
     page.keyboard.press("Escape")
@@ -771,6 +709,8 @@ def test_fact_seal_reserves_padding_for_birth_context_and_long_bubble_expands(si
     assert saved.ok, saved.text()
     page.reload()
     expect(page.locator("#birth-district")).to_have_value("1803361")
+    # Restoring the district selects it before its asynchronous location lookup finishes.
+    expect(page.locator("#location-feedback")).to_contain_text("Asia/Shanghai")
     runtimes[-1].model = LongReadingModel(runtimes[-1])
     answered(page, lambda: reply(page, "请结合我的八字看看近期重心"))
     expect(page.locator("#reading-content .fact-seal")).to_be_visible()

@@ -241,16 +241,11 @@ def validate_reading(reading, session) -> str | None:
         state.setdefault(
             "calendar_timezone", getattr(session, "calendar_timezone", "Asia/Shanghai")
         )
-    current = reading
-    if getattr(session, "history", None):
-        current, error = session.history.draft(session, reading)
-        if error:
-            return error
     for validator in session.output_validators.values():
-        dom_err = validator(current, state)
+        dom_err = validator(reading, state)
         if dom_err:
             errors.append(dom_err)
-    calc_err = validate_calculation_facts(current, state)
+    calc_err = validate_calculation_facts(reading, state)
     if calc_err:
         errors.append(calc_err)
     if session.policy_judge is not None:

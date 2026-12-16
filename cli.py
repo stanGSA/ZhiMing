@@ -47,9 +47,7 @@ def draw(
 
         async def run_once():
             try:
-                outcome = await runtime.turn(question)
-                runtime.finish_conversation()
-                return outcome
+                return await runtime.turn(question)
             finally:
                 await runtime.close_model()
 
@@ -117,10 +115,8 @@ def chat(
                 )
                 continue
             if text == "/new":
-                runtime.finish_conversation()
                 runtime.session.state.clear()
                 runtime.session.cache.clear()
-                runtime.session.raw_inputs.clear()
                 console.print("下一条问题将开始新占卜。", markup=False)
                 continue
             if text == "/redraw":
@@ -137,7 +133,6 @@ def chat(
         async def run_chat():
             try:
                 await interact()
-                runtime.finish_conversation()
             finally:
                 await runtime.close_model()
 

@@ -15,15 +15,11 @@ import secrets
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from memory.facts import MemoryStore
-
 # Bump when the privacy notice (web_static/privacy.html) changes in substance.
-PRIVACY_VERSION = "2026-12-15.4"
+PRIVACY_VERSION = "2026-11-27"
 SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 EMAIL_LOCAL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+")
 EMAIL_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
@@ -37,10 +33,6 @@ class AccountError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
-
-
-class StaleMemoryError(ValueError):
-    """An intervening consent change or deletion invalidated this request."""
 
 
 def email_key(value: str) -> str:
@@ -149,17 +141,6 @@ class AccountStore:
           created_at REAL NOT NULL, expires_at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(user_id);
         """)
-        self.memory = MemoryStore(self.db)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            columns = {row[1] for row in self.db.execute("PRAGMA table_info(accounts)")}
-            for name, definition in (
-                ("memory_enabled", "INTEGER NOT NULL DEFAULT 0 CHECK(memory_enabled IN (0,1))"),
-                ("memory_consent_version", "TEXT"),
-                ("memory_generation", "INTEGER NOT NULL DEFAULT 0"),
-            ):
-                if name not in columns:
-                    self.db.execute(f"ALTER TABLE accounts ADD COLUMN {name} {definition}")
 
     @staticmethod
     def public(row) -> dict:
@@ -199,76 +180,6 @@ class AccountStore:
         row = self.db.execute("SELECT * FROM accounts WHERE user_id=?", (user_id,)).fetchone()
         return self.public(row) if row else None
 
-    def memory_settings(self, user_id: str) -> dict:
-        row = self.db.execute(
-            "SELECT memory_enabled,memory_consent_version,memory_generation FROM accounts "
-            "WHERE user_id=?",
-            (user_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(user_id)
-        version = row["memory_consent_version"]
-        return {
-            "enabled": bool(row["memory_enabled"]) and version == PRIVACY_VERSION,
-            "consent_version": version,
-            "generation": row["memory_generation"],
-        }
-
-    def set_memory_enabled(
-        self,
-        user_id: str,
-        enabled: bool,
-        *,
-        clear: bool = False,
-        expected_generation: int | None = None,
-    ) -> dict:
-        if enabled and clear:
-            raise ValueError("清空长期记忆时必须同时关闭开关。")
-        version = PRIVACY_VERSION if enabled else None
-        with self.db:
-            # Lock before comparing so another connection cannot revoke consent
-            # between the comparison and a destructive clear (or a new grant).
-            self.db.execute("BEGIN IMMEDIATE")
-            current = self.memory_settings(user_id)
-            if expected_generation is not None and expected_generation != current["generation"]:
-                raise StaleMemoryError("记忆设置已变化，请刷新后重试。")
-            changed = self.db.execute(
-                "UPDATE accounts SET memory_enabled=?,memory_consent_version=? WHERE user_id=? "
-                "AND (memory_enabled!=? OR memory_consent_version IS NOT ?)",
-                (enabled, version, user_id, enabled, version),
-            ).rowcount
-            if clear:
-                self.memory.clear(user_id)
-            elif changed:
-                self.memory.invalidate(user_id)
-                # Index only after consent, including records created before
-                # this feature and while the account had recall switched off.
-                self.memory.refresh_index(user_id)
-            return self.memory_settings(user_id)
-
-    @contextmanager
-    def memory_job_write(
-        self, user_id: str, job_id: str, generation: int, *, lease: str | None = None
-    ) -> Iterator[sqlite3.Connection]:
-        """Authorize a completed job and commit its result once, in the same transaction.
-
-        Never hold this transaction during extraction or a model request. A deletion may
-        have cancelled the job while a worker still had the old inputs in memory.
-        """
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            claimed = self.db.execute(
-                "DELETE FROM memory_jobs WHERE user_id=? AND job_id=? AND memory_generation=? "
-                "AND lease IS ? AND consent_version=? AND EXISTS (SELECT 1 FROM accounts a "
-                "WHERE a.user_id=memory_jobs.user_id AND a.memory_enabled=1 "
-                "AND a.memory_generation=memory_jobs.memory_generation "
-                "AND a.memory_consent_version=memory_jobs.consent_version)",
-                (user_id, job_id, generation, lease, PRIVACY_VERSION),
-            ).rowcount
-            if not claimed:
-                raise StaleMemoryError("记忆任务已失效。")
-            yield self.db
-
     def credentials(self, identifier: str) -> tuple[dict, str] | None:
         row = self.db.execute(
             "SELECT * FROM accounts WHERE username_key=?", (email_key(identifier),)
@@ -290,7 +201,6 @@ class AccountStore:
 
     def delete(self, user_id: str) -> None:
         with self.db:
-            self.memory.clear(user_id)
             self.db.execute("DELETE FROM account_sessions WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM accounts WHERE user_id=?", (user_id,))
 

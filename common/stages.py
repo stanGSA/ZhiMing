@@ -8,23 +8,6 @@ def available(tool, session):
     name = tool.name
     if session.role == "reviewer":
         return True
-    if session.history_intent == "query":
-        return name in {"recall", "peek_reading", "ask_user"}
-    if session.history_intent == "compare":
-        # The profile says nothing about past readings. Open the new reading
-        # first so the model gets an authoritative history status.
-        if state.get("complete") or not state.get("compare_history"):
-            return name == "start_reading"
-        if session.history_pending:
-            return name == "ask_user"
-        if name == "read_reading":
-            return False
-        if name in {"recall", "peek_reading"}:
-            return bool(state.get("signals"))
-    if name in {"recall", "peek_reading"}:
-        return not session.pinned_reading_id and (
-            state.get("response_mode") != "followup" or state.get("complete")
-        )
     if state.get("repair_only") and not state.get("complete"):
         if session.role == "orchestrator":
             return name == "submit_reading" or (

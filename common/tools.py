@@ -33,7 +33,6 @@ from harness.models import ToolResult, ValidationMessage
 from harness.registry import Tool
 from harness.session import valid_timezone
 from knowledge.kb import KnowledgeBase
-from memory.accounts import StaleMemoryError
 from plugins.base import MEANING_FIELDS
 from plugins.context import inferred_birth
 from signals.merge import fingerprint, merge_signals, model_view, undisclosed
@@ -294,18 +293,6 @@ def profile_trace_view(arguments: dict, data: dict) -> tuple[dict, dict]:
 
 
 def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) -> list[Tool]:
-    def history_denial(session, reading_id: str | None) -> ToolResult | None:
-        # A selected record and an in-progress reading can always be explained. Other
-        # cross-session lookups (including the implicit latest record) require consent.
-        active = session.state.get("active_reading_id")
-        if session.allow_history_recall or (
-            reading_id and reading_id in (session.pinned_reading_id, active)
-        ):
-            return None
-        return ToolResult.failure(
-            "history_disabled", "长期记忆已关闭，请用户在历史记录中打开要追问的解读。"
-        )
-
     def start_validator(args, session):
         if session.pinned_reading_id:
             return "本次正在追问指定历史解读，请使用read_reading，不要开启新记录。"
@@ -319,13 +306,8 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         return None
 
     def start(args, session):
-        if session.history and (err := session.history.gate(session, "start_reading")):
-            return ToolResult.failure("validation_failed", err)
         previous = None
         if args.parent_reading_id:
-            denied = history_denial(session, args.parent_reading_id)
-            if denied:
-                return denied
             previous = store.get_reading(session.user_id, args.parent_reading_id)
             if previous is None:
                 return ToolResult.failure("missing_reading", "关联的记录不属于当前用户")
@@ -346,11 +328,7 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         )
         session.state["systems"] = session.state.get("systems") or args.systems
         spread = session.state.get("selected_spread") or args.requested_spread or spread
-        if not spread and "tarot" in (session.state.get("systems") or ()):
-            spread = session.preferences.get("tarot.spread")
         session.state["requested_spread"] = spread
-        if session.history:
-            session.history.automatic(session, args.question)
         result = {"reading_id": reading_id, "question": args.question, "requested_spread": spread}
         result["systems"] = session.state.get("systems")
         result["domain_rules"] = rules_for(
@@ -358,8 +336,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         )
         if previous:
             result["previous_reading"] = previous_view(previous)
-        if session.history_intent == "compare":
-            result["history_status"] = session.history.status
         return result
 
     def previous_view(row) -> dict:
@@ -608,11 +584,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
     def ask_validator(args, session):
         if session.state.get("asked_this_turn"):
             return "每轮最多追问一次"
-        if session.history_pending:
-            return None  # The handler replaces model prose with the actual candidates.
-        for check in session.text_validators:
-            if error := check(session, args.question, asking=True):
-                return error
         if pending_input(session) or CORRECTION.search(" ".join(session.user_messages[-1:])):
             return None
         if _has_complete_gregorian_birth_for_calc(session) and PREMATURE_CALENDAR_ASK.search(
@@ -657,10 +628,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         return None
 
     def ask(args, session):
-        if session.history_pending:
-            args.question = session.history.clarify(session)
-        elif session.text_accepted and not session.text_accepted(session):
-            return ToolResult.failure("stale_memory", "账号或记忆已变化，请刷新后重新提问。")
         session.state["asked_this_turn"] = True
         return {"text": args.question}
 
@@ -729,8 +696,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         }
 
     def read(args, session):
-        if session.history and (err := session.history.gate(session, "read_reading")):
-            return ToolResult.failure("validation_failed", err)
         if session.pinned_reading_id and args.reading_id not in (None, session.pinned_reading_id):
             return ToolResult.failure(
                 "reading_mismatch", "本次问题已绑定历史解读，不能切换到其他记录。"
@@ -738,9 +703,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         reading_id = (
             session.pinned_reading_id or args.reading_id or session.state.get("active_reading_id")
         )
-        denied = history_denial(session, reading_id)
-        if denied:
-            return denied
         if not reading_id:
             recent = store.recent_readings(session.user_id, limit=1)
             reading_id = recent[0]["reading_id"] if recent else None
@@ -791,8 +753,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
             complete=False,
             response_mode="followup",
         )
-        if session.history:
-            session.history.restored = True
         session.birth_context = result.get("birth_context_json") or None
         calculations = result.get("calculations_json") or {}
         session.state["calculations"] = calculations
@@ -849,7 +809,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         dumped = patch.model_dump(mode="json")
         for field_name in (
             "verdict",
-            "memory_refs",
             "question_type",
             "systems_used",
             "summary",
@@ -948,20 +907,14 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
             failure = await session.policy_judge.check(authored_texts(args), session)
             if failure:
                 return failure
-        if session.history:
-            output, usage = session.history.output(session, args)
-        else:
-            output, usage = args.model_dump(mode="json"), {}
+        output = args.model_dump(mode="json")
         if output.get("verdict") is None:
             output.pop("verdict", None)
         state = session.state
         response_id = None
         review = None
         if state.get("response_mode") == "followup":
-            try:
-                response_id = store.save_response(session, output, **usage)
-            except StaleMemoryError as exc:
-                return ToolResult.failure("stale_memory", str(exc))
+            response_id = store.save_response(session, output)
         else:
             merged = merged_for(session) if state.get("signals") else None
             notes = state.setdefault("review_notes", [])
@@ -987,10 +940,7 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
                     state.get("specialist_reports"),
                     merge=merged,
                     reviews=notes,
-                    **usage,
                 )
-            except StaleMemoryError as exc:
-                return ToolResult.failure("stale_memory", str(exc))
             except StaleBirthError as exc:
                 return ToolResult.failure("birth_version_conflict", str(exc))
         state["complete"] = True
@@ -1029,7 +979,6 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
             start,
             idempotent=False,
             validator=start_validator,
-            model_result=lambda data: {k: v for k, v in data.items() if k != "previous_reading"},
         ),
         Tool(
             "get_profile",

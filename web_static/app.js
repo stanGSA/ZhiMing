@@ -339,324 +339,6 @@ function bindExport(link, epoch) {
   };
 }
 
-// A change notification carries no account or memory content. Each open page
-// reads its own view, guarded by the epoch it was originally opened with.
-const memoryChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("zhiming-memory") : null;
-
-function refreshMemoryPanel() {
-  $("#account-dialog[open] #account-memory[open]")?.dispatchEvent(new Event("memory-change"));
-}
-
-let memoryRefresh = 0;
-async function refreshMemoryDefaults() {
-  if (!state?.account) return;
-  const epoch = state.session_epoch;
-  const request = ++memoryRefresh;
-  try {
-    const next = await api("/api/session", { epoch });
-    // A notification cannot identify the account. Never attach the old page's
-    // form values to another session, or replay a command on the new grant.
-    if (request !== memoryRefresh || state?.session_epoch !== epoch || next.session_epoch !== epoch) return;
-    state.memory_generation = next.memory_generation;
-    state.history_pending = next.history_pending;
-    if (PAGE === "tarot" && !busy) applySpreadPreference(next);
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
-const MEMORY_KEYS = {
-  "style.length": "回答长度", "style.tone": "回答语气", "tarot.spread": "默认牌阵",
-  "career.status": "工作近况", "study.status": "学业近况", "relocation.plan": "搬迁计划",
-  "relationship.status": "情感近况", "concern.current": "近期关注", "reading.feedback": "解读反馈",
-};
-const MEMORY_VALUES = {
-  "style.length": { brief: "简短", detailed: "详细" },
-  "style.tone": { direct: "直接", gentle: "温和" },
-  "tarot.spread": { single: "单张牌", three_card: "三张牌", decision: "二选一决策牌阵" },
-  "reading.feedback": { resonated: "有共鸣", not_resonated: "没有共鸣" },
-};
-const MEMORY_STATUS = {
-  superseded: "已取代", corrected: "已更正", retracted: "已撤回", expired: "已过期",
-};
-
-function memoryDate(instant, withTime = false) {
-  const date = new Date(instant);
-  return Number.isNaN(date.getTime()) ? "日期未知" : date.toLocaleDateString("zh-CN", {
-    year: "numeric", month: "long", day: "numeric", timeZone: "Asia/Shanghai",
-    ...(withTime ? { hour: "2-digit", minute: "2-digit", hour12: false } : {}),
-  });
-}
-
-function memorySection(epoch) {
-  const section = node("details", "account-section");
-  section.id = "account-memory";
-  const panel = node("div", "memory-panel");
-  const status = node("p", "memory-status");
-  status.setAttribute("role", "status");
-  const controls = node("div", "account-form memory-controls");
-  const info = node("a", "account-link", "阅读长期记忆说明 ↗");
-  info.href = "/privacy#memory";
-  info.target = "_blank";
-  info.rel = "noopener";
-  const actions = node("div", "btn-row");
-  const command = node("form", "memory-command");
-  const input = node("textarea");
-  input.id = "memory-command";
-  input.rows = 2;
-  input.maxLength = 4000;
-  input.required = true;
-  input.autocomplete = "off";
-  input.setAttribute("aria-describedby", "memory-target memory-examples");
-  const selection = node("div", "memory-selection");
-  const target = node("p");
-  target.id = "memory-target";
-  target.setAttribute("role", "status");
-  const cancel = button("取消更正", "btn btn-text");
-  selection.append(target, cancel);
-  const examples = node("p");
-  examples.id = "memory-examples";
-  const submit = button("提交要求", "btn btn-primary", "submit");
-  command.append(selection, labelled("写下你的要求", input), examples, submit);
-  const feedback = node("p", "memory-feedback");
-  feedback.setAttribute("role", "status");
-  controls.append(
-    status,
-    node("p", "", "开启后，新对话或空闲超时时，系统会从你亲手输入的陈述中自动保存偏好、近况、关注和解读反馈，并整理会话摘要。感情近况和默认牌阵仍需明确要求。真实模型可能收到原话、相关记录和计算结果。"),
-    info, actions, command, feedback,
-  );
-
-  const ledger = node("div", "memory-ledger");
-  const filters = node("div", "memory-filters");
-  filters.setAttribute("role", "group");
-  filters.setAttribute("aria-label", "筛选记忆");
-  const items = node("div", "memory-items");
-  const help = node("p", "memory-help", "停用后仍可在这里查看、删除记忆。「导出我的记录」包含当前和历史记忆、原话依据与摘要。清空记忆会保留当前对话、生辰档案和原有解读。");
-  ledger.append(node("h3", "", "我的记忆"), filters, items, help);
-  panel.append(controls, ledger);
-  section.append(node("summary", "", "长期记忆"), panel);
-  let snapshot = null;
-  let history = false;
-  let loading = false;
-  let reload = false;
-  let correction = null;
-
-  // Resolve the target by id, never by its position or the remaining row count.
-  function selectConcern(fact = null, stale = false) {
-    correction = fact ? { id: fact.fact_id, generation: snapshot.settings.generation } : null;
-    selection.hidden = !fact && !stale;
-    submit.disabled = stale;
-    cancel.textContent = stale ? "放弃草稿" : "取消更正";
-    target.textContent = stale ? "原条目或授权已变化，请重新选择要更正的记忆。"
-      : fact ? `正在更正近期关注「${fact.value}」` : "";
-    input.placeholder = fact ? "写下完整的更正要求" : "请记住我喜欢简短回答";
-    examples.textContent = fact
-      ? `请手写完整句子，例如「你记错了，请记住我最近关注${fact.value === "考研" ? "跳槽" : "考研"}」。`
-      : "更正可写「你记错了，我喜欢详细回答」。撤回可写「忘掉我的回答长度偏好」。";
-  }
-  selectConcern();
-  cancel.addEventListener("click", () => {
-    if (submit.disabled) input.value = "";
-    selectConcern();
-    feedback.textContent = "";
-    input.focus();
-  });
-
-  function entry(fact) {
-    const row = node("article", "memory-entry");
-    const active = fact.status === "active";
-    const key = Object.hasOwn(MEMORY_KEYS, fact.key) ? MEMORY_KEYS[fact.key] : fact.key;
-    const values = MEMORY_VALUES[fact.key];
-    const value = values && Object.hasOwn(values, fact.value) ? values[fact.value] : fact.value;
-    const label = node("div", "memory-entry-head");
-    label.append(node("span", "", key), node("strong", "", value));
-    if (!active || fact.pinned) label.append(node("span", "memory-badge", active ? "已置顶" : MEMORY_STATUS[fact.status]));
-    const recorded = memoryDate(fact.known_at);
-    const confirmed = memoryDate(fact.confirmed_at);
-    const dates = [`记录于${recorded}`];
-    if (fact.actor === "consolidator") dates.unshift("自动保存");
-    if (fact.key === "reading.feedback" && fact.scope?.startsWith("reading:"))
-      dates.push("解读 " + fact.scope.slice(8, 16));
-    if (active && confirmed !== recorded) dates.push(`${confirmed}确认`);
-    if (active && fact.expires_at) dates.push(`${memoryDate(fact.expires_at)}到期`);
-    if (fact.status === "expired" && fact.expires_at) dates.push(`${memoryDate(fact.expires_at)}过期`);
-    if (!active && fact.valid_to && fact.status !== "corrected") dates.push(`${memoryDate(fact.valid_to)}失效`);
-    const evidence = node("blockquote", "memory-evidence");
-    evidence.append(node("span", "", "依据"), document.createTextNode(fact.evidence));
-    const footer = node("div", "memory-entry-actions");
-    const path = `/api/memory/facts/${encodeURIComponent(fact.fact_id)}`;
-    if (active && snapshot.settings.enabled) {
-      const pin = button(fact.pinned ? "取消置顶" : "置顶", "btn btn-text");
-      pin.addEventListener("click", () => load(`${path}/pin`, {
-        method: "PUT",
-        body: JSON.stringify({ pinned: !fact.pinned, expected_generation: snapshot.settings.generation }),
-      }));
-      footer.append(pin);
-      if (fact.key === "concern.current") {
-        const correct = button("更正这条", "btn btn-text");
-        correct.addEventListener("click", () => {
-          selectConcern(fact);
-          feedback.textContent = "";
-          input.focus({ preventScroll: true });
-          command.scrollIntoView({ block: "nearest" });
-        });
-        footer.append(correct);
-      }
-    }
-    const remove = button("删除这条记忆", "btn btn-text");
-    remove.addEventListener("click", async () => {
-      const ok = await askConfirm({
-        title: "删除这条记忆？",
-        text: `「${key} · ${value}」及其依据将被永久删除。其他版本、当前对话和原解读会保留。`,
-        confirm: "删除",
-      });
-      if (ok && row.isConnected) load(path, { method: "DELETE" });
-    });
-    footer.append(remove);
-    row.append(label, node("p", "memory-date", dates.join(" · ")), evidence, footer);
-    return row;
-  }
-
-  function renderItems() {
-    const current = snapshot.facts.filter((f) => f.status === "active");
-    const previous = snapshot.facts.filter((f) => f.status !== "active");
-    current.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-    const selected = history ? previous : current;
-    const summaries = snapshot.episodes.length;
-    const tabs = [`当前 · ${current.length}`, `历史 · ${previous.length}` + (summaries ? ` / 摘要 · ${summaries}` : "")];
-    filters.replaceChildren(...tabs.map((title, i) => {
-      const tab = button(title, "btn btn-text");
-      tab.setAttribute("aria-pressed", String(history === Boolean(i)));
-      tab.addEventListener("click", () => {
-        history = Boolean(i);
-        renderItems();
-        filters.children[i].focus({ preventScroll: true });
-      });
-      return tab;
-    }));
-    items.replaceChildren(...selected.map(entry));
-    if (!selected.length && !(history && summaries)) {
-      const message = history ? "暂无历史版本。更正、取代或撤回后，旧记录会显示在这里。"
-        : "还没有当前记忆。开启后，可以写「请记住我喜欢简短回答」。";
-      items.append(node("p", "memory-empty", message));
-    }
-    if (history && summaries) {
-      items.append(node("h4", "", "会话摘要"));
-      for (const episode of snapshot.episodes) {
-        const details = node("details", "memory-episode");
-        details.append(node("summary", "", memoryDate(episode.ended_at, true)),
-          node("p", "memory-evidence", episode.digest));
-        items.append(details);
-      }
-    }
-  }
-
-  function render(data) {
-    snapshot = data;
-    const { enabled, generation } = data.settings;
-    if (correction && (!enabled || correction.generation !== generation || !data.facts.some(
-      (fact) => fact.fact_id === correction.id && fact.status === "active",
-    ))) selectConcern(null, true);
-    const hasHistory = data.facts.some((fact) => fact.status !== "active");
-    status.textContent = `长期记忆已${enabled ? "开启" : "关闭"} · ${data.facts.length} 条记忆${hasHistory ? "（含历史）" : ""}`;
-    status.classList.toggle("enabled", enabled);
-    command.hidden = !enabled;
-    if (!enabled) input.value = "";
-    const change = (enable, clear = false) => load("/api/memory/settings", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: enable, clear, expected_generation: generation,
-        consent_version: enable ? data.privacy_version : null,
-      }),
-    });
-    const toggle = button(enabled ? "停用并保留" : "同意并开启", enabled ? "btn btn-ghost" : "btn btn-primary");
-    toggle.addEventListener("click", () => change(!enabled));
-    const clear = button("关闭并清空", "btn btn-text memory-clear");
-    clear.addEventListener("click", async () => {
-      const ok = await askConfirm({
-        title: "关闭并清空长期记忆？",
-        text: "将永久删除所有记忆、历史版本和会话摘要。当前对话、足迹和生辰档案会保留。",
-        confirm: "确认清空", keep: "取消",
-      });
-      if (ok && clear.isConnected) change(false, true);
-    });
-    actions.replaceChildren(toggle, clear);
-    renderItems();
-    ledger.hidden = false;
-  }
-
-  async function load(path = "/api/memory", options = {}) {
-    if (loading) {
-      if (!options.method) reload = true;
-      return;
-    }
-    loading = true;
-    panel.inert = true;
-    feedback.textContent = "";
-    feedback.classList.remove("error");
-    if (!snapshot) status.textContent = "正在读取…";
-    const saving = path === "/api/memory/commands";
-    try {
-      const data = await api(path, { ...options, epoch });
-      if (options.method) memoryChannel?.postMessage("changed");
-      if (state?.session_epoch !== epoch) return;
-      state.memory_generation = data.settings.generation;
-      if (options.method && PAGE === "tarot") refreshMemoryDefaults();
-      if (!section.isConnected) return;
-      if (saving) {
-        input.value = "";
-        history = false;
-        selectConcern();
-      }
-      render(data);
-      feedback.textContent = data.message || "";
-    } catch (error) {
-      feedback.classList.add("error");
-      feedback.textContent = error.message;
-      if (!options.method || error.status === 409 || error.status === 404) {
-        if (correction) {
-          selectConcern(null, true);
-          feedback.textContent = "原条目或授权已变化，请重新读取记忆并重新选择。";
-        }
-        snapshot = null;
-        command.hidden = ledger.hidden = true;
-        items.replaceChildren();
-        status.textContent = "请重新读取记忆";
-        const retry = button("重新读取", "btn btn-ghost");
-        retry.addEventListener("click", () => load());
-        actions.replaceChildren(retry);
-      }
-    } finally {
-      loading = panel.inert = false;
-      if (reload && section.isConnected && section.open) {
-        reload = false;
-        load();
-      }
-    }
-  }
-  command.hidden = ledger.hidden = true;
-  command.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const text = input.value.trim();
-    if (!text || !snapshot?.settings.enabled || submit.disabled) return;
-    load("/api/memory/commands", {
-      method: "POST",
-      body: JSON.stringify({
-        text, expected_generation: snapshot.settings.generation,
-        ...(correction ? { fact_id: correction.id } : {}),
-      }),
-    });
-  });
-  section.addEventListener("toggle", () => {
-    if (section.open) load();
-  });
-  section.addEventListener("memory-change", () => {
-    $("#confirm-dialog")?.close("cancel");
-    load();
-  });
-  return section;
-}
-
 function openAccount() {
   const dialog = $("#account-dialog");
   const account = state?.account;
@@ -750,7 +432,7 @@ function openAccount() {
   const removalForm = node("form", "account-form");
   const removalSubmit = button("永久注销", "btn btn-danger", "submit");
   removalForm.append(
-    node("p", "", "将删除账号、生辰档案、长期记忆、全部解读与运行日志，并退出所有设备。此操作无法撤回，可先导出记录。"),
+    node("p", "", "将删除账号、生辰档案、全部解读与运行日志，并退出所有设备。此操作无法撤回，可先导出记录。"),
     accountField("输入密码确认", "delete-password", "current-password"),
     removalSubmit,
   );
@@ -775,7 +457,7 @@ function openAccount() {
     }
   });
   removal.append(removalForm);
-  dialog.replaceChildren(node("h2", "", account.email), intro, actions, memorySection(epoch), password, removal, privacy);
+  dialog.replaceChildren(node("h2", "", account.email), intro, actions, password, removal, privacy);
   dialog.showModal();
 }
 
@@ -949,7 +631,6 @@ function showMessage(message) {
   );
   item.append(node("span", "msg-label", message.role === "user" ? "问" : "答"));
   const body = node("div", "msg-body");
-  if (message.status === "submit_reading") item.classList.add("msg-reading");
   if (message.stale) body.append(node("p", "reading-confidence", "旧生辰记录"));
   body.append(node("p", "msg-text", message.text));
   if (message.role === "assistant" && message.status === "submit_reading" && $("#reading")
@@ -1008,7 +689,7 @@ function stageOf(label) {
   return "calc";
 }
 
-function showThinking(historyOnly = false) {
+function showThinking() {
   $("#thinking")?.remove();
   clearInterval(trackClock);
   const box = $("#messages");
@@ -1020,8 +701,7 @@ function showThinking(historyOnly = false) {
   const now = node("div", "track-now");
   const clock = node("time", "track-clock", "0.0 s");
   clock.setAttribute("aria-hidden", "true");
-  const label = historyOnly ? "正在查找历史记录……" : page.thinking || "正在观照你的问题……";
-  now.append(node("i"), node("span", "", label), clock);
+  now.append(node("i"), node("span", "", page.thinking || "正在观照你的问题……"), clock);
   const track = node("ol", "track");
   TRACK_STAGES.forEach(([id, name, optional]) => {
     const step = node("li", "pending");
@@ -1085,69 +765,10 @@ function renderTranscript() {
   else if ($("#welcome")) box.append($("#welcome").content.cloneNode(true));
 }
 
-// Suggested follow-ups and starter questions are composed on behalf of the user.
-// Keep their origin outside the prompt, including across a failed send and retry.
-const suggestedInputs = new WeakMap();
-
-function prefill(input, question) {
-  input.value = question;
-  suggestedInputs.set(input, input.value.trim());
-}
-
-function authoredInput(input) {
-  const text = input.value.trim();
-  const suggestion = suggestedInputs.get(input);
-  return !text || (suggestion && text.includes(suggestion)) ? null : text;
-}
-
-// Preflight possible commands and lookups before a feature adds a form, mood,
-// date or draw. The server repeats both decisions when the actual request arrives.
-async function routeInput(input, ordinary) {
-  if (busy || !state) return;
-  const rawInput = authoredInput(input);
-  const text = input.value.trim();
-  const pending = state.history_pending;
-  const command = rawInput && new RegExp(state.memory_command_prefix).test(rawInput);
-  const lookup = !followupReadingId && text
-    && (pending || new RegExp(state.history_hint, "i").test(text));
-  if (!command && !lookup)
-    return ordinary(rawInput);
-
-  const epoch = state.session_epoch;
-  const generation = state.memory_generation;
-  const revision = ++localStateEpoch;
-  let result;
-  setBusy(true);
-  try {
-    result = await api("/api/memory/intent", {
-      epoch, method: "POST", body: JSON.stringify({ text }),
-    });
-  } catch (error) {
-    toast(error.message);
-    return;
-  } finally {
-    if (revision === localStateEpoch) setBusy(false);
-  }
-  // Never resubmit a draft against a grant or conversation that changed in flight.
-  if (revision !== localStateEpoch || epoch !== state?.session_epoch
-    || generation !== state.memory_generation || pending !== state.history_pending
-    || text !== input.value.trim()
-    || rawInput !== authoredInput(input)) {
-    toast("页面或记忆设置已变化，请核对后重新提交。");
-    return;
-  }
-  if (result.is_command && rawInput)
-    return send({ message: text, rawInput, input, extra: { memory_only: true } });
-  if (!followupReadingId && (result.history_intent === "query"
-    || (pending && !result.history_intent)))
-    return send({ message: text, rawInput, input, extra: { history_only: true } });
-  return ordinary(rawInput);
-}
-
 function draft(question) {
   if (busy || !state || !$("#message")) return;
   if (page.draft?.(question)) return;
-  prefill($("#message"), question);
+  $("#message").value = question;
   fitComposer();
   $("#message").focus();
   $("#chat-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1161,17 +782,17 @@ function fitComposer() {
   box.style.height = `${box.scrollHeight}px`;
 }
 
-async function send({ message, rawInput = null, extra = {}, input = $("#message") }, birth) {
+async function send({ message, extra = {} }, birth) {
   ++localStateEpoch;
   clearTimeout(refreshTimer);
   if (!state.messages.some((item) => (item.system || "auto") === SYSTEM))
     $("#messages").replaceChildren();
   showMessage({ role: "user", text: message });
-  if (!extra.memory_only) showThinking(extra.history_only);
+  showThinking();
   setBusy(true);
-  const unsent = input.value;
+  const unsent = $("#message").value;
   let handled = false;
-  input.value = "";
+  $("#message").value = "";
   fitComposer();
   const progressId = crypto.randomUUID();
   const progress = new EventSource(`/api/progress?request_id=${progressId}&system=${SYSTEM}`);
@@ -1184,29 +805,16 @@ async function send({ message, rawInput = null, extra = {}, input = $("#message"
     const next = await api("/api/chat", {
       method: "POST",
       headers: { "X-Zhiming-Progress": progressId },
-      body: JSON.stringify({ message, raw_input: rawInput, system: SYSTEM, birth, ...extra,
-        expected_generation: state.memory_generation,
-        ...(followupReadingId && !extra.memory_only ? { reading_id: followupReadingId } : {}) }),
+      body: JSON.stringify({ message, system: SYSTEM, birth, ...extra,
+        ...(followupReadingId ? { reading_id: followupReadingId } : {}) }),
     });
-    const answer = next.messages.at(-1);
-    const memory = answer?.status === "memory";
-    if (!memory && !extra.history_only && ["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
-      && answer?.status !== "crisis_support")
+    if (["auto", "bazi", "astro", "daily"].includes(SYSTEM) && !followupReadingId
+      && next.messages.at(-1)?.status !== "crisis_support")
       acceptBirthVersion(next.birth_version);
-    suggestedInputs.delete(input);
-    const fresh = answer?.status === "submit_reading";
-    applyState(next, false, memory || (extra.history_only && !fresh), fresh);
-    if (extra.history_only && input.id === "tarot-question" && !fresh) {
-      $("#messages").scrollIntoView({ behavior: "smooth", block: "center" });
-      handled = true;
-    }
-    if (memory) {
-      memoryChannel?.postMessage("changed");
-      refreshMemoryPanel();
-      if (input.id === "tarot-question") toast(answer.text);
-    }
+    const fresh = next.messages.at(-1)?.status === "submit_reading";
+    applyState(next, false, false, fresh);
     // A page may take over what happens next (塔罗 turns the view to its face-down cards).
-    if (fresh) handled = Boolean(page.onAnswered?.());
+    handled = fresh && Boolean(page.onAnswered?.());
     if (fresh && !handled) {
       toast("解读已整理好。");
       // The reading spans the page below the dialogue window: bring it into view, and keep it
@@ -1218,36 +826,30 @@ async function send({ message, rawInput = null, extra = {}, input = $("#message"
     $("#thinking")?.remove();
     clearInterval(trackClock);
     showMessage({ role: "assistant", text: error.message, status: "error" });
-    input.value = unsent;
+    $("#message").value = unsent;
     fitComposer();
     setBusy(false);
     toast(error.message);
-    if (error.status === 409 && (extra.memory_only || extra.history_only)) refreshMemoryDefaults();
-    if (!extra.memory_only && !extra.history_only) page.onSendFailed?.();
+    page.onSendFailed?.();
     await handleBirthError(error);
   } finally {
     progress.close();
   }
-  if (!busy && window.innerWidth > 760) input.focus({ preventScroll: handled });
+  if (!busy && window.innerWidth > 760) $("#message").focus({ preventScroll: handled });
 }
 
 function initComposer() {
   const form = $("#chat-form");
   if (!form) return;
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    routeInput($("#message"), submitQuestion);
-  });
-  function submitQuestion(rawInput) {
+    if (busy || !state) return;
     const text = $("#message").value.trim();
-    // A record selected from 足迹 already owns a snapshot. The current page's
-    // unfinished forms and deck have no bearing on a follow-up about it.
-    if (followupReadingId && text) return send({ message: text, rawInput });
     const composed = page.compose ? page.compose(text) : text ? { message: text } : null;
     if (!composed) return;
     if ($("#birth-form") && !validateBirth()) return;
-    return send({ ...composed, rawInput }, $("#birth-form") ? birthInfo() : state.birth);
-  }
+    await send(composed, $("#birth-form") ? birthInfo() : state.birth);
+  });
   $("#message").addEventListener("input", fitComposer);
   $("#message").addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
@@ -1564,7 +1166,6 @@ async function deleteReading(item) {
   if (!confirmed || busy) return;
   try {
     await api(`/api/readings/${encodeURIComponent(item.reading_id)}`, { method: "DELETE", epoch });
-    if (state.account) memoryChannel?.postMessage("changed");
     if (followupReadingId === item.reading_id) followupReadingId = null;
     if (currentReading?.reading_id === item.reading_id) renderReading(null);
     historyView.items = historyView.items.filter((entry) => entry.reading_id !== item.reading_id);
@@ -1589,7 +1190,6 @@ async function clearReadings() {
   if (!confirmed || busy) return;
   try {
     const result = await api("/api/readings", { method: "DELETE", epoch });
-    if (state.account) memoryChannel?.postMessage("changed");
     followupReadingId = null;
     renderReading(null);
     historyView.items = [];
@@ -1750,7 +1350,7 @@ async function forgetRecords() {
   const confirmed = await askConfirm({
     title: "清除这段问道足迹？",
     text: state.account
-      ? "将关闭并清空长期记忆，删除此账号的生辰档案、全部解读记录、对话与运行日志。账号本身保留，此操作无法撤回。"
+      ? "将删除此账号的生辰档案、全部解读记录、对话与运行日志；账号本身保留。此操作无法撤回。"
       : "将删除当前浏览器会话的生辰资料、解读记录与对话。此操作无法撤回。",
     confirm: "确认清除",
     keep: "保留记录",
@@ -1760,7 +1360,6 @@ async function forgetRecords() {
   ++localStateEpoch;
   try {
     const cleared = await api("/api/session", { method: "DELETE", epoch });
-    if (state.account) memoryChannel?.postMessage("changed");
     page.onNewSession?.({ forget: true });
     applyState(cleared, true);
     acceptBirthVersion(state.birth_version);
@@ -3543,7 +3142,6 @@ function cardBack() {
 }
 
 let spread = "three_card";
-let manualSpread = false;
 /* idle → picking (fan out the deck) → waiting (request sent) → reveal (tap to flip) → done.
    A reply without cards (a clarifying question, an error) leaves the round open: question,
    spread and chosen positions stay, and the next message in the dialogue continues it. */
@@ -3567,15 +3165,6 @@ const SPREAD_HINTS = {
 
 function drawnCards() {
   return currentReading?.tarot?.cards || [];
-}
-
-function applySpreadPreference(next) {
-  if (tarotPhase !== "idle" || manualSpread || next.tarot_round || next.busy || drawnCards().length) return;
-  const preferred = next.memory_spread || "three_card";
-  if (spread !== preferred && Object.hasOwn(SPREAD_POSITIONS, preferred)) {
-    spread = preferred;
-    renderSpread(null);
-  }
 }
 
 function updateTarot() {
@@ -3608,7 +3197,7 @@ function updateTarot() {
       ? "在这里回复知命，所选的牌会沿用"
       : drawnCards().length
         ? "就这组牌继续追问，比如：这张牌在提醒我什么？"
-        : "可直接查历史，比如「我上次抽到了什么牌？」";
+        : "抽牌之后，可在这里就这组牌追问";
 }
 
 function buildDeck() {
@@ -3649,8 +3238,7 @@ function pickCard(index, card) {
   // round reset during the flight must neither send nor read the next round's state.
   const draw =
     picked.length === size
-      ? { message: $("#tarot-question").value.trim(), rawInput: authoredInput($("#tarot-question")),
-          spread, picks: [...picked] }
+      ? { message: $("#tarot-question").value.trim(), spread, picks: [...picked] }
       : null;
   const round = tarotRound;
   const target = $$("#tarot-spread .card-face")[picked.length - 1];
@@ -3697,7 +3285,7 @@ function drawCards(draw) {
   renderSpread(null);
   // The server shuffles the deck face down; these positions decide which cards are dealt.
   return send(
-    { message: draw.message, rawInput: draw.rawInput, extra: { spread: draw.spread, picks: draw.picks } },
+    { message: draw.message, extra: { spread: draw.spread, picks: draw.picks } },
     state.birth,
   );
 }
@@ -3719,8 +3307,6 @@ function resetTarot() {
 // while looking at a record comes back, unless the records themselves are being cleared.
 function newTarotSession({ forget = false } = {}) {
   resetTarot();
-  manualSpread = false;
-  if (forget || !questionDraft) suggestedInputs.delete($("#tarot-question"));
   $("#tarot-question").value = forget ? "" : questionDraft || "";
   questionDraft = null;
   updateTarot(); // the slots follow when the new session's state arrives
@@ -4339,14 +3925,13 @@ const PAGES = {
             toast("这一轮已经开始抽牌。想换牌阵，请先点「重新起问」。");
             return;
           }
-          manualSpread = true;
           spread = choice.dataset.spread;
           renderSpread(null);
         }),
       );
       $("#tarot-form").addEventListener("submit", (event) => {
         event.preventDefault();
-        if (tarotPhase === "idle") routeInput($("#tarot-question"), beginPicking);
+        beginPicking();
       });
       $("#flip-all").addEventListener("click", () =>
         drawnCards().forEach((_, index) => setTimeout(() => flipCard(index), index * 260)),
@@ -4369,22 +3954,15 @@ const PAGES = {
         toast("请先从牌堆中选完牌。");
         return null;
       }
-      if (text) {
-        const input = $("#tarot-question");
-        if (authoredInput($("#message"))) {
-          suggestedInputs.delete(input);
-          input.value = text;
-        } else prefill(input, text);
-      }
+      if (text) $("#tarot-question").value = text;
       $("#message").value = "";
       fitComposer();
-      if (text) beginPicking();
-      else routeInput($("#tarot-question"), beginPicking);
+      beginPicking();
       return null;
     },
     draft(question) {
       if (drawnCards().length || tarotPhase === "open") return false;
-      if (tarotPhase === "idle") prefill($("#tarot-question"), question);
+      if (tarotPhase === "idle") $("#tarot-question").value = question;
       $("#tarot-form").scrollIntoView({ behavior: "smooth", block: "center" });
       $("#tarot-question").focus({ preventScroll: true });
       return true;
@@ -4410,22 +3988,15 @@ const PAGES = {
     onState(next, first) {
       if (drawnCards().length) return;
       if (first && next.tarot_round) restoreRound(next.tarot_round, next.busy);
-      else if (tarotPhase === "waiting" && !next.busy) {
-        if (!next.tarot_round && next.messages.at(-1)?.status === "memory") {
-          // A command recognized only on the server did not open a draw.
-          newTarotSession();
-          renderSpread(null);
-        } else openRound();
-      }
-      applySpreadPreference(next);
+      else if (tarotPhase === "waiting" && !next.busy) openRound();
     },
     onReading: onTarotReading,
   },
   name: {
     hint: "Enter 发送 · 会连同上方姓名一起解读",
-    onState(next, first, background) {
+    onState(next, first) {
       if (first && next.name_analysis) restoreName(next.name_analysis);
-      else if (!background && !next.name_analysis && !next.reading) restoreName(null);
+      else if (!next.name_analysis && !next.reading) restoreName(null);
     },
     init() {
       $("#name-form").addEventListener("submit", (event) => {
@@ -4550,10 +4121,6 @@ function init() {
   });
   if (birthChannel) birthChannel.onmessage = (event) => {
     if (state && !busy && event.data?.birth_version !== state.birth_version) refresh();
-  };
-  if (memoryChannel) memoryChannel.onmessage = () => {
-    refreshMemoryPanel();
-    refreshMemoryDefaults();
   };
   initComposer();
   $$('a[href^="#"]').forEach((link) => {
