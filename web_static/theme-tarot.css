@@ -644,7 +644,7 @@ main {
 }
 /* Until every card is turned, the meaning stays veiled. */
 .tarot-lower.veiled #reading-content,
-.tarot-lower.veiled #messages .msg-reading:nth-last-child(1 of .msg-reading) .msg-body {
+.tarot-lower.veiled #messages .msg-assistant:last-child .msg-body {
   filter: blur(7px);
   user-select: none;
   pointer-events: none;

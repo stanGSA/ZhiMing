@@ -73,7 +73,7 @@ async def test_deleting_a_reading_removes_its_follow_ups_traces_and_conversation
     await client.get("/api/session")
     kept = await ask(client, "保留的问题")
     current = await ask(client, "要删除的问题")
-    followup = await client.post("/api/chat", json={"message": "第二张牌具体什么意思？"})
+    await client.post("/api/chat", json={"message": "第二张牌具体什么意思？"})
     runtime = runtimes[-1]
     traces = runtime.tracer.user_dir(runtime.session.user_id)
 
@@ -85,10 +85,7 @@ async def test_deleting_a_reading_removes_its_follow_ups_traces_and_conversation
         )
 
     assert tagged(current["reading_id"]) and tagged(kept["reading_id"])
-    deleted = await client.delete(
-        f"/api/readings/{current['reading_id']}",
-        headers={"X-Zhiming-Session-Epoch": followup.json()["session_epoch"]},
-    )
+    deleted = await client.delete(f"/api/readings/{current['reading_id']}")
     assert deleted.json() == {"deleted": [current["reading_id"]]}
     assert (await client.get(f"/api/readings/{current['reading_id']}")).status_code == 404
     assert not tagged(current["reading_id"]) and tagged(kept["reading_id"])
@@ -98,19 +95,11 @@ async def test_deleting_a_reading_removes_its_follow_ups_traces_and_conversation
     # The conversation about the deleted record starts over instead of failing later.
     assert state["reading"] is None and state["messages"] == []
     assert [item["reading_id"] for item in state["history"]] == [kept["reading_id"]]
-    missing = await client.delete(
-        f"/api/readings/{current['reading_id']}",
-        headers={"X-Zhiming-Session-Epoch": state["session_epoch"]},
-    )
+    missing = await client.delete(f"/api/readings/{current['reading_id']}")
     assert missing.status_code == 404 and missing.json()["detail"]["code"] == "not_found"
 
     await ask(client, "再问一个")
-    current_page = (await client.get("/api/session")).json()
-    cleared = (
-        await client.delete(
-            "/api/readings", headers={"X-Zhiming-Session-Epoch": current_page["session_epoch"]}
-        )
-    ).json()
+    cleared = (await client.delete("/api/readings")).json()
     assert len(cleared["deleted"]) == 2
     state = (await client.get("/api/session")).json()
     assert state["history"] == [] and state["history_total"] == 0
@@ -120,8 +109,6 @@ async def test_records_are_not_deleted_while_a_reading_is_in_progress(browser):
     client, _, runtimes = browser
     await client.get("/api/session")
     reading = await ask(client, "进行中")
-    page = (await client.get("/api/session")).json()
-    headers = {"X-Zhiming-Session-Epoch": page["session_epoch"]}
     started, release = asyncio.Event(), asyncio.Event()
     original = runtimes[-1].turn
 
@@ -134,15 +121,14 @@ async def test_records_are_not_deleted_while_a_reading_is_in_progress(browser):
     task = asyncio.create_task(client.post("/api/chat", json={"message": "再抽一张"}))
     await asyncio.wait_for(started.wait(), timeout=3)
     for request in (
-        client.delete(f"/api/readings/{reading['reading_id']}", headers=headers),
-        client.delete("/api/readings", headers=headers),
+        client.delete(f"/api/readings/{reading['reading_id']}"),
+        client.delete("/api/readings"),
     ):
         busy = await request
         assert busy.status_code == 409 and busy.json()["detail"]["code"] == "conflict"
     release.set()
     assert (await task).status_code == 200
-    deleted = await client.delete(f"/api/readings/{reading['reading_id']}", headers=headers)
-    assert deleted.status_code == 200
+    assert (await client.delete(f"/api/readings/{reading['reading_id']}")).status_code == 200
 
 
 async def test_export_contains_everything_entered(browser):
@@ -150,10 +136,8 @@ async def test_export_contains_everything_entered(browser):
     await client.get("/api/session")
     await client.put("/api/birth", json={"date": "2001-11-25", "location_id": "1803361"})
     reading = await ask(client, "导出的问题")
-    followup = await client.post("/api/chat", json={"message": "第二张牌具体什么意思？"})
-    response = await client.get(
-        "/api/export", headers={"X-Zhiming-Session-Epoch": followup.json()["session_epoch"]}
-    )
+    await client.post("/api/chat", json={"message": "第二张牌具体什么意思？"})
+    response = await client.get("/api/export")
     assert response.status_code == 200
     assert response.headers["content-disposition"].startswith("attachment; filename=")
     assert response.headers["cache-control"] == "no-store"
@@ -245,16 +229,13 @@ async def test_deleting_a_shared_record_clears_every_conversation_in_one_step(pr
         tarot = await client.post("/api/chat", json={"message": "下个月的重心", "system": "tarot"})
         reading_id = tarot.json()["reading"]["reading_id"]
         # The ask page follows up on the same record: two conversations now refer to it.
-        followup = await client.post(
+        await client.post(
             "/api/chat", json={"message": "第二张牌具体什么意思？", "reading_id": reading_id}
         )
         assert all(r.session.state.get("active_reading_id") == reading_id for r in runtimes)
         built = len(runtimes)
         broken.append(True)  # rebuilding a runtime now fails, as without a model config
-        deleted = await client.delete(
-            f"/api/readings/{reading_id}",
-            headers={"X-Zhiming-Session-Epoch": followup.json()["session_epoch"]},
-        )
+        deleted = await client.delete(f"/api/readings/{reading_id}")
         assert deleted.status_code == 200
         assert len(runtimes) == built  # cleared in memory, nothing rebuilt
         for system in ("auto", "tarot"):
@@ -281,10 +262,7 @@ async def test_deleting_an_earlier_reading_stops_resending_its_input(browser):
     assert kept_id != deleted_id
     # A different feature also holds a system memory note about the old reading.
     await client.get("/api/session?system=tarot")
-    deleted = await client.delete(
-        f"/api/readings/{deleted_id}", headers={"X-Zhiming-Session-Epoch": second["session_epoch"]}
-    )
-    assert deleted.status_code == 200
+    assert (await client.delete(f"/api/readings/{deleted_id}")).status_code == 200
     assert (await client.get(f"/api/readings/{deleted_id}")).status_code == 404
     assert (await client.get(f"/api/readings/{kept_id}")).status_code == 200
     for system in ("auto", "tarot"):

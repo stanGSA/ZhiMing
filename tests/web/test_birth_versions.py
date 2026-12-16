@@ -298,11 +298,7 @@ async def test_forget_keeps_revision_monotonic_and_rejects_old_tabs(browser):
     client, _, _ = browser
     await client.get("/api/session")
     before = (await client.post("/api/chart", json={"system": "bazi", "birth": BIRTH})).json()
-    deleted = (
-        await client.delete(
-            "/api/session?system=bazi", headers={"X-Zhiming-Session-Epoch": before["session_epoch"]}
-        )
-    ).json()
+    deleted = (await client.delete("/api/session?system=bazi")).json()
     assert deleted["birth_version"] > before["birth_version"]
     assert deleted["session_revision"] > before["session_revision"]
     stale = await client.post(

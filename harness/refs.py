@@ -7,43 +7,6 @@ sees is one it may submit. Full results, with every source, stay in state and th
 """
 
 from copy import deepcopy
-from dataclasses import dataclass, field
-
-
-@dataclass
-class MemoryRefs:
-    """Turn-local labels, independent of calculation aliases and the tool cache."""
-
-    items: dict[str, dict] = field(default_factory=dict)
-    viewed: dict[str, dict] = field(default_factory=dict)
-
-    def register(self, item: dict) -> str:
-        for alias, old in self.items.items():
-            if (item["kind"], item["item_id"]) == (old["kind"], old["item_id"]):
-                return alias
-        alias = f"M{len(self.items) + 1}"
-        self.items[alias] = item
-        return alias
-
-    def resolve(self, refs):
-        """Only call after checking inline claims against the individual snapshots."""
-        stable, used = [], []
-        for ref in dict.fromkeys(refs):
-            alias, _, fact = ref.partition(".")
-            source = self.items[alias]
-            used.append(source)
-            if fact:
-                # A response locates its parent's calculation, never its own.
-                rid = self.viewed[alias]["reading_id"]
-                used.append({"kind": "reading", "item_id": rid})
-                entry = {"kind": "reading", "record_id": rid, "fact_id": fact}
-            else:
-                entry = {"kind": source["kind"], "record_id": source["item_id"]}
-                if source["kind"] == "response":
-                    entry["reading_id"] = source["parent_id"]
-            if entry not in stable:
-                stable.append(entry)
-        return stable, used
 
 
 def short(ref: str, session) -> str:
@@ -58,7 +21,7 @@ def short(ref: str, session) -> str:
 
 
 def transform(value, session, *, restore=False):
-    aliases = session.state.get("ref_alias", {})
+    aliases = session.state.setdefault("ref_alias", {})
     reverse = {full: alias for alias, full in aliases.items()}
     citable = None if restore else session.state.get("allowed_refs")
     hidden = object()
@@ -71,7 +34,6 @@ def transform(value, session, *, restore=False):
         if citable is not None and item not in citable:
             return hidden
         if item not in reverse:
-            session.state.setdefault("ref_alias", aliases)
             alias = f"R{len(aliases) + 1}"
             aliases[alias] = item
             reverse[item] = alias

@@ -29,21 +29,14 @@ def test_sharing_requires_exact_https_origin_and_strong_password(settings):
         create_web_app(**settings)
 
 
-async def test_all_shared_routes_require_credentials_before_creating_runtime(project):
+async def test_all_shared_routes_require_credentials_before_creating_runtime():
     def forbidden_factory(**kwargs):
         pytest.fail("Unauthenticated visitors must not create a runtime")
 
-    # An authenticated request runs database maintenance even on static routes.
     app = create_web_app(
-        root=project,
-        public_origin=ORIGIN,
-        share_password=PASSWORD,
-        runtime_factory=forbidden_factory,
+        public_origin=ORIGIN, share_password=PASSWORD, runtime_factory=forbidden_factory
     )
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client,
-    ):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
         for path in ("/", "/static/app.js", "/api/session", "/openapi.json"):
             response = await client.get(path)
             assert response.status_code == 401

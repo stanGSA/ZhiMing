@@ -61,7 +61,7 @@ async def execute(runtime, name, arguments):
             if tool.exclusive_key:
                 runtime.session.state[tool.exclusive_key] = True
     runtime.tracer.log(
-        runtime.session, "tool_result", **runtime.registry.trace_payload(call, result)
+        runtime.session, "tool_result", call=call.model_dump(), result=result.model_dump()
     )
     return result
 

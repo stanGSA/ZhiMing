@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 import time
 from copy import deepcopy
 from types import SimpleNamespace
@@ -12,13 +11,11 @@ from pydantic import ValidationError
 from agents.lite import LiteModel
 from agents.schemas import ConsultInput, SpecialistReport
 from agents.specialists import CONTINUE_PROMPT, SpecialistSpec
-from common.schemas import Reading
 from common.validation import report_matches_profile
 from harness.loop import CURRENT_CALL_ID, run_turn
 from harness.models import ToolResult, TurnOutcome
 from harness.refs import transform
 from harness.registry import Tool
-from memory.claims import ENUM_PATTERNS, KEYS
 from plugins.context import location_choices, range_provenance, resolve_birth_location
 
 FAILURES = {
@@ -48,86 +45,6 @@ SINGLE_VALUE_KEYS = (
     "timeframe_tz",
 )
 VISIBLE = ("system", "label", "status", "answer", "points", "missing", "confidence")
-
-# Historical references introduced by the orchestrator. A date such as “年底之前”
-# and generic domain words such as “月亮” do not make a question historical.
-_RECALL = re.compile(
-    r"上次|上回|那次|你说过|之前(?:说|提|聊|问|算|抽|解读)|"
-    r"历史(?:解读|记录)|长期记忆|画像与最近记录|相关记忆|核心记忆|\bm\d+|peek_reading|recall"
-)
-_WEB_SUFFIX = re.compile(
-    r"\n+(?:我选择的牌阵为：|我在出生信息表中填写的资料：|本次只追问历史解读 |咨询日期：|醒来时的感受：)"
-)
-
-
-def _scoped(session) -> bool:
-    return session.allow_history_recall and session.user_id.startswith("acct-")
-
-
-def _questions(session) -> list[tuple[str, str]]:
-    """Pair browser prompts with the actual question and its clarifications."""
-    start = session.state.get("question_message_index", 0)
-    original = {
-        item["message_index"]: item["text"]
-        for item in session.raw_inputs
-        if item.get("message_index", -1) >= start
-    }
-    return [
-        (message, original.get(i) or _WEB_SUFFIX.split(message, 1)[0])
-        for i, message in enumerate(session.user_messages[start:], start)
-    ]
-
-
-def _check_question(args: ConsultInput, session) -> str | None:
-    questions = _questions(session)
-    # A plan may simply echo the complete browser prompt. Keep the authored part.
-    source = "\n".join(raw for _, raw in questions)
-    if args.sub_question in source:
-        return None
-    args.sub_question = (
-        dict(questions).get(args.sub_question) or _WEB_SUFFIX.split(args.sub_question, 1)[0].strip()
-    )
-    if not args.sub_question:
-        return "请只向专家转交本次用户问题"
-    if args.sub_question in source:
-        return None
-
-    proposed = re.sub(r"\s+", "", args.sub_question).casefold()
-    source = source.casefold()
-    denied = "子问题包含额外的记忆或历史信息，请只转交本次用户问题"
-    if any(match[0] not in source for match in _RECALL.finditer(proposed)):
-        return denied
-    if session.history and session.history.refs.items:
-        # History includes unstructured explanations. Even a paraphrase may reveal
-        # one. Forward only original user wording while private records are in view.
-        return denied
-    for key, value in session.core_facts:
-        if args.system in KEYS[key].get("systems", ()):
-            continue
-        if any(token in proposed and token not in source for token in (key, value)):
-            return denied
-        # “简单分析” or a domain question about the single-card spread is not
-        # itself a statement about a user's enduring preference.
-        pattern = ENUM_PATTERNS.get(key, {}).get(value)
-        if pattern and not re.search(pattern, source, re.I):
-            if re.search(
-                rf"(?:偏好|喜欢|习惯|默认|惯用)(?:的|用|是|为)?(?:{pattern})", proposed, re.I
-            ):
-                return denied
-            if key.startswith("style."):
-                for clause in re.split(r"[，,。；;！？]", proposed):
-                    if re.search(pattern, clause) and re.search(r"回答|回复|语气|口吻", clause):
-                        return denied
-
-    # Reuse calculation checks for newly introduced claims, including card
-    # orientations and pillar positions. Do not attach report warnings to a question.
-    reading = Reading.model_construct(question_type="trait", summary=proposed)
-    state = {**session.state, "output_warnings": []}
-    for system in ("tarot", "bazi", "astro"):
-        validator = session.output_validators.get(system)
-        if validator and validator(reading, state):
-            return denied
-    return None
 
 
 def project(data: dict) -> dict:
@@ -290,8 +207,6 @@ class ConsultService:
             return f"未接入该体系专家，可用：{'、'.join(self.specs)}"
         if state.get("response_mode") == "followup":
             return "追问请用read_reading读取原记录作答，不再咨询专家或重新计算"
-        if _scoped(session) and (error := _check_question(args, session)):
-            return error
         resolve_birth_location(args, session)
         if args.location_id and args.location_id not in state.get("locations", {}):
             return "location_id须先由resolve_location解析并确认；" + location_choices(session)
@@ -337,11 +252,9 @@ class ConsultService:
             "question_source": parent.get("question_source", parent["question"]),
             "question_message_index": parent.get("question_message_index", 0),
             "seed": parent.get("seed"),
-            "requested_spread": (
-                drawn.get("spread") or args.spread or parent.get("requested_spread")
-            )
-            if spec.system == "tarot"
-            else None,
+            "requested_spread": drawn.get("spread")
+            or args.spread
+            or parent.get("requested_spread"),
             "signals": [],
             "facts": [],
             "allowed_refs": set(),
@@ -392,23 +305,12 @@ class ConsultService:
                 "content": "本体系可用画像：" + json.dumps(profile, ensure_ascii=False),
             },
         ]
-        if spec.system == "tarot" and (spread := session.preferences.get("tarot.spread")):
-            messages.append(
-                {
-                    "role": "system",
-                    "content": f"用户的默认牌阵为 {spread}。本次选择或已有抽牌结果优先。",
-                }
-            )
-        state = self.child_state(spec, args, session.state)
-        if _scoped(session):
-            # Compaction can also expose state["question"] in the recovery snapshot.
-            state["question"] = state["question_source"] = self.original_question(session)
         parent_budget = session.turn_budget
         return session.spawn(
             spec.system,
             spec.system,
             messages=messages,
-            state=state,
+            state=self.child_state(spec, args, session.state),
             profile=profile,
             parent_call_id=CURRENT_CALL_ID.get(),
             budget=None
@@ -417,20 +319,13 @@ class ConsultService:
             continue_prompt=CONTINUE_PROMPT,
         )
 
-    @staticmethod
-    def original_question(session) -> str:
-        if _scoped(session):
-            questions = _questions(session)
-            return questions[0][1] if questions else ""
-        return session.state["question"]
-
     def brief(self, spec: SpecialistSpec, args: ConsultInput, session) -> str:
         kept = session.state.get("specialist_facts", {}).get(spec.system)
         return json.dumps(
             {
                 "system": args.system,
                 "sub_question": args.sub_question,
-                "original_question": self.original_question(session),
+                "original_question": session.state["question"],
                 "timeframe": args.timeframe.model_dump() if args.timeframe else None,
                 "location_id": args.location_id,
                 "spread": args.spread,
