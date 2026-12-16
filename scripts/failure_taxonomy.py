@@ -179,6 +179,9 @@ def scan_traces(directory: Path) -> Counter:
             call = event.get("call") or {}
             if event.get("event") != "tool_result" or not call.get("argument_error"):
                 continue
+            if event.get("trace_redacted"):
+                reasons["原始参数已脱敏，无法重放"] += 1
+                continue
             raw = call.get("raw_arguments") or ""
             try:
                 json.loads(raw)

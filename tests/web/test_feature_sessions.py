@@ -193,12 +193,14 @@ async def test_feature_locks_are_independent_but_forget_checks_all_features(brow
         await client.get("/api/session?system=bazi")
         response = await client.post("/api/chart", json={"system": "bazi", "birth": BIRTH})
         assert response.status_code == 200 and response.json()["chart"]
-        assert not (await client.get("/api/session?system=bazi")).json()["busy"]
-        assert (await client.delete("/api/session?system=bazi")).status_code == 409
+        bazi = (await client.get("/api/session?system=bazi")).json()
+        assert not bazi["busy"]
+        headers = {"X-Zhiming-Session-Epoch": bazi["session_epoch"]}
+        assert (await client.delete("/api/session?system=bazi", headers=headers)).status_code == 409
     finally:
         release.set()
         await pending
-    await client.delete("/api/session?system=bazi")
+    assert (await client.delete("/api/session?system=bazi", headers=headers)).status_code == 200
     for system in ("auto", "tarot", "bazi"):
         data = (await client.get(f"/api/session?system={system}")).json()
         assert data["messages"] == data["history"] == []

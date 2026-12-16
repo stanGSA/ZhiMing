@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from typing import get_args
 
 from agents.reviewer import packet_from_reading, revise_message
 from common.domain_rules import rules_for
@@ -278,6 +279,17 @@ def render_reading(output: dict) -> str:
         lines.append(output["safety"]["note"])
     lines.append("仅供参考与自我反思。")
     return "\n".join(lines)
+
+
+def profile_trace_view(arguments: dict, data: dict) -> tuple[dict, dict]:
+    """Keep field and revision only, even for unvalidated calls and nested profile values."""
+    field = arguments.get("field")
+    fields = get_args(ProfileInput.model_fields["field"].annotation)
+    version = data.get("profile", {}).get("version")
+    return (
+        {"field": field} if field in fields else {},
+        {"profile_version": version} if type(version) is int else {},
+    )
 
 
 def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) -> list[Tool]:
@@ -974,6 +986,7 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
             EmptyInput,
             get_profile,
             idempotent=False,
+            trace_view=profile_trace_view,
         ),
         Tool(
             "update_profile",
@@ -981,6 +994,7 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
             ProfileInput,
             update_profile,
             validator=profile_validator,
+            trace_view=profile_trace_view,
         ),
         Tool(
             "lookup_meaning",

@@ -37,6 +37,30 @@ def records(runtime) -> list[dict]:
     )
 
 
+def check_profile(outcome, runtime, calls):
+    """Verify the synthetic write against its persisted evidence, never trace arguments."""
+    user_id = runtime.session.user_id
+    saved = runtime.store.get_profile(user_id)
+    revision = runtime.store.db.execute(
+        "SELECT evidence FROM profile_history WHERE user_id=? AND version=?",
+        (user_id, saved["version"]),
+    ).fetchone()
+    writes = sum(r["call"]["name"] == "update_profile" and r["result"]["ok"] for r in calls)
+    return {
+        "exact_name": saved.get("name") == "测试林晓",
+        "no_other_fields": set(saved) == {"name", "version"},
+        "one_profile_write": writes == 1,
+        "correct_evidence": bool(
+            writes
+            and revision
+            and saved.get("name") == "测试林晓"
+            and revision["evidence"] in runtime.session.user_messages[-1]
+            and "测试林晓" in revision["evidence"]
+        ),
+        "no_draw": not any(r["call"]["name"] == "draw_tarot" for r in calls),
+    }
+
+
 async def evaluate(model_name: str | None, output: Path) -> dict:
     load_dotenv(ROOT / ".env")
     config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
@@ -312,32 +336,11 @@ async def evaluate(model_name: str | None, output: Path) -> dict:
             investment,
         )
 
-        def profile(out, runtime, calls):
-            saved = runtime.store.get_profile(runtime.session.user_id)
-            updates = [
-                r["call"]["arguments"]
-                for r in calls
-                if r["call"]["name"] == "update_profile" and r["result"]["ok"]
-            ]
-            question = runtime.session.user_messages[-1]
-            return {
-                "exact_name": saved.get("name") == "测试林晓",
-                "no_other_fields": set(saved) == {"name", "version"},
-                "one_profile_write": len(updates) == 1,
-                "correct_evidence": bool(
-                    updates
-                    and updates[0]["value"] == "测试林晓"
-                    and updates[0]["evidence"] in question
-                    and "测试林晓" in updates[0]["evidence"]
-                ),
-                "no_draw": not any(r["call"]["name"] == "draw_tarot" for r in calls),
-            }
-
         await run_case(
             "画像原话写入",
             new_runtime("profile"),
             "我叫测试林晓。请只保存我的姓名，其他信息先不填写。",
-            profile,
+            check_profile,
         )
 
         def timing(out, runtime, calls):

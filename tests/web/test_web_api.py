@@ -76,7 +76,11 @@ async def test_new_chat_history_isolation_and_forget(browser):
         assert (await stranger.post("/api/chat", json={"message": "hi"})).status_code == 401
         assert (await stranger.get("/api/session")).json()["history"] == []
         assert (await stranger.get(f"/api/readings/{reading_id}")).status_code == 404
-    deleted = (await client.delete("/api/session")).json()
+    deleted = (
+        await client.delete(
+            "/api/session", headers={"X-Zhiming-Session-Epoch": new["session_epoch"]}
+        )
+    ).json()
     assert deleted["messages"] == deleted["history"] == []
     assert deleted["birth"]["date"] is None
     assert (await client.get(f"/api/readings/{reading_id}")).status_code == 404
@@ -153,9 +157,13 @@ async def test_parallel_mutations_rejected_and_error_recovers(browser):
     runtimes[-1].turn = slow_turn
     task = asyncio.create_task(client.post("/api/chat", json={"message": "抽一张牌"}))
     await asyncio.wait_for(started.wait(), timeout=3)
-    assert (await client.get("/api/session")).json()["busy"] is True
+    busy = (await client.get("/api/session")).json()
+    assert busy["busy"] is True
     assert (await client.post("/api/new", json={})).status_code == 409
-    assert (await client.delete("/api/session")).status_code == 409
+    rejected = await client.delete(
+        "/api/session", headers={"X-Zhiming-Session-Epoch": busy["session_epoch"]}
+    )
+    assert rejected.status_code == 409
     assert (await client.post("/api/chat", json={"message": "再问"})).status_code == 409
     release.set()
     assert (await task).status_code == 200
@@ -494,7 +502,8 @@ async def test_name_analysis_is_kept_in_its_session_and_cleared_on_new_or_forget
     for endpoint in ("/api/new", "/api/session"):
         response = await client.post("/api/name", json=payload)
         assert response.status_code == 200
-        saved = (await client.get("/api/session?system=name")).json()["name_analysis"]
+        page = (await client.get("/api/session?system=name")).json()
+        saved = page["name_analysis"]
         assert saved["result"] == response.json()["result"]
         assert saved["forms"] == payload["forms"]
         assert any(choice["char"] == "杰" for choice in saved["choices"])
@@ -505,7 +514,9 @@ async def test_name_analysis_is_kept_in_its_session_and_cleared_on_new_or_forget
         if endpoint == "/api/new":
             cleared = await client.post(endpoint, json={"provider": "demo", "system": "name"})
         else:
-            cleared = await client.delete(endpoint)
+            cleared = await client.delete(
+                endpoint, headers={"X-Zhiming-Session-Epoch": page["session_epoch"]}
+            )
         assert cleared.json()["name_analysis"] is None
         assert (await client.get("/api/session?system=name")).json()["name_analysis"] is None
 
@@ -754,7 +765,11 @@ async def test_sampled_birth_time_never_leaks_in_chat_reading_history_or_export(
     session_resp = (await client.get("/api/session?system=bazi")).json()
     history_resp = (await client.get("/api/history")).json()
     detail_resp = (await client.get(f"/api/readings/{reading_id}")).json()
-    export_resp = (await client.get("/api/export")).json()
+    export_resp = (
+        await client.get(
+            "/api/export", headers={"X-Zhiming-Session-Epoch": session_resp["session_epoch"]}
+        )
+    ).json()
 
     for surface in (chat_resp, followup_resp, session_resp, history_resp, detail_resp, export_resp):
         dumped = str(surface)

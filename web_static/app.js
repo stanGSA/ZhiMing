@@ -139,7 +139,7 @@ const STATUS_TEXT = {
   504: "服务响应超时，请稍后重试。",
 };
 
-async function api(path, options = {}) {
+async function api(path, { epoch = state?.session_epoch, download = false, ...options } = {}) {
   const scoped = new URL(path, location.origin);
   if (["/api/session", "/api/birth"].includes(scoped.pathname))
     scoped.searchParams.set("system", SYSTEM);
@@ -155,6 +155,7 @@ async function api(path, options = {}) {
       headers: {
         "Content-Type": "application/json",
         "X-Zhiming-Client": "web",
+        ...(epoch ? { "X-Zhiming-Session-Epoch": epoch } : {}),
         ...(state ? { "X-Zhiming-Birth-Version": String(birthDirty ? formBirthVersion : state.birth_version ?? 0) } : {}),
         ...options.headers,
       },
@@ -170,6 +171,7 @@ async function api(path, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+  if (download && response.ok) return response;
   let data = null;
   try {
     data = await response.json();
@@ -188,6 +190,11 @@ async function api(path, options = {}) {
     error.status = response.status;
     if (detail?.request_id) error.message += `（错误编号 ${detail.request_id}）`;
     if (error.code === "session_expired") sessionExpired();
+    if (error.code === "session_changed") {
+      closeSessionControls();
+      showNotice(error.message, [["刷新页面", () => location.reload()]]);
+      toast(error.message);
+    }
     throw error;
   }
   if (data === null) throw new Error("服务返回的内容无法读取，请刷新页面后重试。");
@@ -300,6 +307,38 @@ function accountField(label, id, autocomplete) {
   return labelled(label, input);
 }
 
+function closeSessionControls() {
+  $("#confirm-dialog")?.close("cancel");
+  const account = $("#account-dialog");
+  account?.close();
+  account?.replaceChildren();
+  closeDrawer();
+}
+
+// Keep the epoch of the dialog/drawer, even if another tab changes the cookie.
+// A direct download link cannot send the epoch header or display a 409 response.
+function bindExport(link, epoch) {
+  link.href = "#";
+  link.download = "";
+  link.onclick = async (event) => {
+    event.preventDefault();
+    if (!epoch) return;
+    try {
+      const response = await api("/api/export", { epoch, download: true });
+      const blob = await response.blob();
+      if (epoch !== state?.session_epoch) return;
+      const file = document.createElement("a");
+      const disposition = response.headers.get("Content-Disposition") || "";
+      file.download = disposition.match(/zhiming-records-\d{4}-\d{2}-\d{2}\.json/)?.[0] || "zhiming-records.json";
+      file.href = URL.createObjectURL(blob);
+      file.click();
+      setTimeout(() => URL.revokeObjectURL(file.href), 1000);
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+}
+
 function openAccount() {
   const dialog = $("#account-dialog");
   const account = state?.account;
@@ -332,13 +371,13 @@ function openAccount() {
     `${Number.isNaN(since.getTime()) ? "" : `注册于 ${since.toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })} · `}生辰档案与解读记录已保存到账号，可在任意设备登录查看。`,
   );
   const exportLink = node("a", "btn btn-ghost", "导出我的记录");
-  exportLink.href = "/api/export";
-  exportLink.download = "";
+  const epoch = state.session_epoch;
+  bindExport(exportLink, epoch);
   const logout = button("退出登录", "btn btn-ghost");
   logout.addEventListener("click", async () => {
     logout.disabled = true;
     try {
-      await api("/api/account/logout", { method: "POST", body: "{}" });
+      await api("/api/account/logout", { method: "POST", body: "{}", epoch });
       remember("zhiming.account", null);
       location.assign("/login");
     } catch (error) {
@@ -368,6 +407,7 @@ function openAccount() {
     passwordSubmit.disabled = true;
     try {
       const result = await api("/api/account/password", {
+        epoch,
         method: "POST",
         body: JSON.stringify({
           current_password: $("#current-password").value,
@@ -405,6 +445,7 @@ function openAccount() {
     removalSubmit.disabled = true;
     try {
       await api("/api/account/delete", {
+        epoch,
         method: "POST",
         body: JSON.stringify({ password: $("#delete-password").value }),
       });
@@ -490,8 +531,6 @@ function injectChrome() {
   const foot = node("div", "drawer-foot");
   const exportLink = node("a", "btn btn-text", "导出记录");
   exportLink.id = "history-export";
-  exportLink.href = "/api/export";
-  exportLink.download = "";
   const clear = button("清空解读记录", "btn btn-text");
   clear.id = "history-clear";
   clear.setAttribute("data-lock", "");
@@ -544,6 +583,8 @@ function askFab() {
 }
 
 function openDrawer() {
+  if (!state) return;
+  bindExport($("#history-export"), state.session_epoch);
   $("#history-drawer").hidden = false;
   $("#scrim").hidden = false;
   $("#history-drawer").focus();
@@ -1115,6 +1156,7 @@ function filterHistory() {
 
 async function deleteReading(item) {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "删除这份解读？",
     text: `「${item.question.split("\n")[0]}」连同它的追问将被删除，无法撤回。各功能当前对话将重新开始，其他已保存的解读保留。`,
@@ -1123,7 +1165,7 @@ async function deleteReading(item) {
   });
   if (!confirmed || busy) return;
   try {
-    await api(`/api/readings/${encodeURIComponent(item.reading_id)}`, { method: "DELETE" });
+    await api(`/api/readings/${encodeURIComponent(item.reading_id)}`, { method: "DELETE", epoch });
     if (followupReadingId === item.reading_id) followupReadingId = null;
     if (currentReading?.reading_id === item.reading_id) renderReading(null);
     historyView.items = historyView.items.filter((entry) => entry.reading_id !== item.reading_id);
@@ -1138,6 +1180,7 @@ async function deleteReading(item) {
 
 async function clearReadings() {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "清空全部解读记录？",
     text: "将删除全部解读与追问，各功能当前对话将重新开始；生辰档案" + (state.account ? "与账号" : "") + "保留。此操作无法撤回，可先导出记录。",
@@ -1146,7 +1189,7 @@ async function clearReadings() {
   });
   if (!confirmed || busy) return;
   try {
-    const result = await api("/api/readings", { method: "DELETE" });
+    const result = await api("/api/readings", { method: "DELETE", epoch });
     followupReadingId = null;
     renderReading(null);
     historyView.items = [];
@@ -1163,6 +1206,14 @@ async function clearReadings() {
 
 function applyState(next, first = false, background = false, fresh = false) {
   if (next.system && next.system !== SYSTEM) return;
+  // Revision numbers and unsent form values belong to the original account.
+  // Discard them before comparing revisions or binding old controls to a new user.
+  if (state && (state.account?.email !== next.account?.email
+      || state.account?.created_at !== next.account?.created_at)) {
+    closeSessionControls();
+    location.replace(location.pathname);
+    return;
+  }
   // A restarted service numbers its revisions afresh: take its state as a first load.
   const restarted = Boolean(state?.instance && next.instance && state.instance !== next.instance);
   if (restarted) first = true;
@@ -1295,6 +1346,7 @@ function wireControls() {
 
 async function forgetRecords() {
   if (busy || !state) return;
+  const epoch = state.session_epoch;
   const confirmed = await askConfirm({
     title: "清除这段问道足迹？",
     text: state.account
@@ -1304,11 +1356,12 @@ async function forgetRecords() {
     keep: "保留记录",
   });
   if (!confirmed || busy) return;
-  page.onNewSession?.({ forget: true });
   setBusy(true);
   ++localStateEpoch;
   try {
-    applyState(await api("/api/session", { method: "DELETE" }), true);
+    const cleared = await api("/api/session", { method: "DELETE", epoch });
+    page.onNewSession?.({ forget: true });
+    applyState(cleared, true);
     acceptBirthVersion(state.birth_version);
     followupReadingId = null;
     setBirthFeedback("", false);

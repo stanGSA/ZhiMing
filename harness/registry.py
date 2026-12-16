@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from harness.models import ToolResult
+from harness.models import ToolCall, ToolResult
 from harness.refs import constrain
 from harness.session import Session
 
@@ -36,6 +36,9 @@ class Tool:
     commit: Callable[[ToolResult, Session], ToolResult] | None = None
 
     available: Callable[[Session], bool] | None = None
+    # Return allowlisted (arguments, data) for the trace only. Arguments may be
+    # unvalidated. The registry strips raw JSON and free-form errors separately.
+    trace_view: Callable[[dict, dict], tuple[dict, dict]] | None = None
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -56,6 +59,42 @@ class Registry:
         if tool.name in self.tools:
             raise ValueError(f"Duplicate tool: {tool.name}")
         self.tools[tool.name] = tool
+
+    def trace_payload(self, call: ToolCall, result: ToolResult) -> dict:
+        """Project before JSONL and listener dispatch, including rejected and cached calls."""
+        tool = self.tools.get(call.name)
+        if tool is not None and tool.trace_view is None:
+            return {"call": call.model_dump(), "result": result.model_dump()}
+
+        # A restricted registry can receive calls to tools it does not expose.
+        # Unknown tools and failed projections must never fall back to raw payloads.
+        arguments, data = {}, {}
+        if tool is not None:
+            try:
+                arguments, data = tool.trace_view(
+                    call.model_dump()["arguments"], result.model_dump()["data"]
+                )
+            except Exception:
+                arguments, data = {}, {}
+        return {
+            "trace_redacted": True,
+            "call": {
+                "id": call.id,
+                "name": call.name,
+                "arguments": arguments,
+                "raw_arguments": None,
+                "argument_error": call.argument_error,
+                "arguments_repaired": call.arguments_repaired,
+            },
+            "result": {
+                "ok": result.ok,
+                "data": data,
+                "code": result.code,
+                "cached": result.cached,
+                # Guard's diagnostic can quote the original JSON or a user-provided key.
+                "error": "参数不是合法JSON对象" if call.argument_error else None,
+            },
+        }
 
     def schemas(self, session: Session) -> list[dict[str, Any]]:
         return [

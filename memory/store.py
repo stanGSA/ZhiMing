@@ -39,6 +39,7 @@ class Store:
           reading_id TEXT NOT NULL,user_id TEXT NOT NULL,session_id TEXT NOT NULL,
           question TEXT NOT NULL,output_json TEXT NOT NULL,created_at TEXT NOT NULL,
           FOREIGN KEY(reading_id) REFERENCES readings(reading_id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS responses_user ON reading_responses(user_id,reading_id);
         CREATE TABLE IF NOT EXISTS specialist_reports(reading_id TEXT NOT NULL,system TEXT NOT NULL,
           report_json TEXT NOT NULL,latency_ms REAL,tokens INTEGER,PRIMARY KEY(reading_id,system),
           FOREIGN KEY(reading_id) REFERENCES readings(reading_id) ON DELETE CASCADE);
@@ -331,21 +332,22 @@ class Store:
         import uuid
 
         response_id = uuid.uuid4().hex
-        if not self.get_reading(session.user_id, session.state["active_reading_id"]):
-            raise ValueError("记录不属于当前用户")
         with self.db:
-            self.db.execute(
-                "INSERT INTO reading_responses VALUES(?,?,?,?,?,?,?)",
+            inserted = self.db.execute(
+                "INSERT INTO reading_responses SELECT ?,reading_id,user_id,?,?,?,? "
+                "FROM readings WHERE reading_id=? AND user_id=?",
                 (
                     response_id,
-                    session.state["active_reading_id"],
-                    session.user_id,
                     session.id,
                     session.user_messages[-1],
                     json.dumps(output, ensure_ascii=False),
                     datetime.now(UTC).isoformat(),
+                    session.state["active_reading_id"],
+                    session.user_id,
                 ),
-            )
+            ).rowcount
+            if not inserted:
+                raise ValueError("记录不属于当前用户")
         return response_id
 
     @staticmethod

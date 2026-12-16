@@ -1155,7 +1155,7 @@ def create_web_app(
                 result.append(item)
         return result
 
-    def get_session(request: Request, system: str | None = None):
+    def get_session(request: Request, system: str | None = None, *, require_epoch: bool = False):
         session = resolve(request.cookies.get(COOKIE, ""))
         if session is None:
             raise HTTPException(
@@ -1163,6 +1163,19 @@ def create_web_app(
                 {
                     "code": "session_expired",
                     "message": "会话已过期。访客请刷新页面重新开始；账号用户请重新登录，云端记录不受影响。",
+                },
+            )
+        # Tabs share a cookie. Compare the page that initiated the action with this
+        # cookie's live family before reading data or creating another feature context.
+        epoch = request.headers.get("x-zhiming-session-epoch")
+        if (require_epoch or epoch is not None) and all(
+            ctx.runtime.session.id != epoch for ctx in family(session)
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_changed",
+                    "message": "账号或对话已切换，操作已取消。请刷新页面后重试。",
                 },
             )
         touch(session)
@@ -1845,10 +1858,8 @@ def create_web_app(
 
     @app.delete("/api/session")
     async def forget(request: Request):
-        session = get_session(request)
-        for context in family(session):
-            available(context)
-        async with session.lock:
+        session = get_session(request, require_epoch=True)
+        async with every_lock(session):
             try:
                 session.runtime.forget(compact=False)
             except OSError as exc:
@@ -1907,7 +1918,7 @@ def create_web_app(
 
     @app.delete("/api/readings/{reading_id}")
     async def delete_reading(reading_id: str, request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         async with every_lock(session):
             if not session.runtime.store.delete_reading(session.user_id, reading_id):
                 raise HTTPException(404, "找不到这份解读，可能已被删除。")
@@ -1917,7 +1928,7 @@ def create_web_app(
 
     @app.delete("/api/readings")
     async def delete_all_readings(request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         async with every_lock(session):
             deleted = session.runtime.store.delete_readings(session.user_id)
             detach_readings(session, set(deleted))
@@ -2010,7 +2021,7 @@ def create_web_app(
 
     @app.get("/api/export")
     async def export_records(request: Request):
-        session = get_session(request, "auto")
+        session = get_session(request, "auto", require_epoch=True)
         owner = session.owner or session
         account = accounts().get(owner.user_id) if owner.account else None
         exported = sanitize_export_for_client(
@@ -2293,6 +2304,8 @@ def create_web_app(
 
     @app.post("/api/account/logout")
     async def sign_out(request: Request):
+        if "x-zhiming-session-epoch" in request.headers:
+            get_session(request, "auto")
         key = request.cookies.get(COOKIE, "")
         current = sessions.get(key)
         if current is not None and current.account is None:

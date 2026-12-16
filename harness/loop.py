@@ -318,8 +318,7 @@ async def run_turn(
                             session,
                             "tool_result",
                             step=step,
-                            call=call.model_dump(),
-                            result=result.model_dump(),
+                            **registry.trace_payload(call, result),
                             latency_ms=round((tracer.clock() - started) * 1000, 3),
                         )
                         if result.ok:
