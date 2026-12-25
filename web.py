@@ -75,7 +75,7 @@ from memory.billing import (
     BillingError,
     BillingStore,
 )
-from memory.quota_requests import REWARD_TOKENS, QuotaRequests
+from memory.quota_requests import QuotaRequests
 from memory.store import Store
 from ops.admin import SESSION_CAPACITY, AdminContext, SessionSettings, parse_admin_ids
 from ops.admin import install as install_admin
@@ -1356,7 +1356,6 @@ def create_web_app(
                 "username_taken",
                 "quota_request_changed",
                 "quota_offer_paused",
-                "quota_week_full",
                 "quota_github_claimed",
             )
             else 422
@@ -2883,7 +2882,7 @@ def create_web_app(
 
     @app.get("/api/quota-offer")
     async def quota_offer():
-        return {"enabled": quota_requests().enabled(), "tokens": REWARD_TOKENS}
+        return quota_requests().offer()
 
     @app.get("/api/quota-request")
     async def quota_request(request: Request):

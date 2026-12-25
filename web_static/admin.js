@@ -1313,8 +1313,7 @@ async function loadQuotaRequests() {
   const result = await call("/api/admin/quota-requests?status=" + encodeURIComponent(filter) + "&offset=" + quotaRequestOffset);
   quotaOffer = result.offer;
   $("#quota-request-meta").textContent = "待审核 " + number(result.counts.pending)
-    + " · 本周剩余 " + number(quotaOffer.weekly_remaining) + " / " + number(quotaOffer.weekly_limit)
-    + " · 每次 " + number(quotaOffer.tokens) + " Token";
+    + " · 每次审核通过后发放 " + number(quotaOffer.tokens) + " Token";
   const toggle = $("#quota-request-toggle");
   toggle.textContent = quotaOffer.enabled ? "暂停申请" : "开放申请";
   toggle.disabled = false;

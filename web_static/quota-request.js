@@ -65,9 +65,7 @@ async function load() {
     ? "免费额度申请暂时关闭，可在这里查看已有申请。"
     : quota.remaining === null
       ? "当前账号已经不限额。"
-      : !offer.weekly_remaining
-        ? "本周名额已满，提交的申请会保留，待下周继续处理。"
-        : "";
+      : "";
   notice.hidden = !notice.textContent;
   $("#quota-current").hidden = !request;
   if (request) {

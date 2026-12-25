@@ -1,12 +1,10 @@
 """Manual free-quota requests, sharing the account and cost-control transaction."""
 
-from datetime import datetime, timedelta
 from time import time
 
-from memory.accounts import SHANGHAI, AccountError, AccountStore
+from memory.accounts import AccountError, AccountStore
 
 REWARD_TOKENS = 100_000
-WEEKLY_LIMIT = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS quota_requests(
@@ -49,23 +47,8 @@ class QuotaRequests:
             self.accounts.costs._put("quota_requests_enabled", enabled)
             self.accounts.costs.audit(admin, "quota_requests_setting", {"enabled": enabled})
 
-    def offer(self, now: float | None = None) -> dict:
-        today = datetime.fromtimestamp(time() if now is None else now, SHANGHAI)
-        monday = (today - timedelta(days=today.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        awarded = self.db.execute(
-            "SELECT COUNT(*) FROM admin_audit "
-            "WHERE action='approve_quota_request' AND at>=? AND at<?",
-            (monday.timestamp(), (monday + timedelta(days=7)).timestamp()),
-        ).fetchone()[0]
-        return {
-            "enabled": self.enabled(),
-            "tokens": REWARD_TOKENS,
-            "weekly_limit": WEEKLY_LIMIT,
-            "weekly_remaining": max(0, WEEKLY_LIMIT - awarded),
-            "next_week_at": (monday + timedelta(days=7)).timestamp(),
-        }
+    def offer(self) -> dict:
+        return {"enabled": self.enabled(), "tokens": REWARD_TOKENS}
 
     def get(self, user_id: str) -> dict | None:
         row = self.db.execute(
@@ -169,11 +152,8 @@ class QuotaRequests:
             now = time()
             awarded = 0
             if status == "approved":
-                offer = self.offer(now)
-                if not offer["enabled"]:
+                if not self.enabled():
                     raise AccountError("quota_offer_paused", "请先开放免费额度申请。")
-                if not offer["weekly_remaining"]:
-                    raise AccountError("quota_week_full", "本周名额已用完，申请保留待审核。")
                 if self.accounts.token_limit(user_id) is None:
                     raise AccountError("quota_request_unlimited", "该账号已不限额。")
                 if previous["source"] == "github" and not verified_github:
@@ -188,7 +168,7 @@ class QuotaRequests:
                     ).fetchone()
                 ):
                     raise AccountError("quota_github_claimed", "该 GitHub 用户名已有到账记录。")
-                awarded = offer["tokens"]
+                awarded = REWARD_TOKENS
                 self.accounts.costs.grant(user_id, awarded, admin, now)
                 self.accounts.costs.audit(
                     admin,

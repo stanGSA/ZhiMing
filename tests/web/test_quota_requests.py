@@ -41,6 +41,8 @@ async def test_applicant_and_admin_can_complete_and_retry_a_review(project):
         assert (await applicant.post("/api/quota-request", json=body)).status_code == 200
         assert (await outsider.get("/api/quota-request")).json()["request"] is None
         queue = (await reviewer.get("/api/admin/quota-requests?status=pending")).json()
+        offer = {"enabled": True, "tokens": rewards.REWARD_TOKENS}
+        assert queue["offer"] == (await applicant.get("/api/quota-offer")).json() == offer
         [entry] = queue["items"]
         assert entry["fork_url"] == "https://github.com/valid-login/renamed-fork"
         review = f"/api/admin/quota-requests/{entry['user_id']}/review"
@@ -71,14 +73,34 @@ async def test_applicant_and_admin_can_complete_and_retry_a_review(project):
         assert status["request"]["status"] == "approved"
         assert status["request"]["awarded_tokens"] == rewards.REWARD_TOKENS
         assert status["quota"]["remaining"] == 250_000 + rewards.REWARD_TOKENS
-        assert status["offer"]["weekly_remaining"] == rewards.WEEKLY_LIMIT - 1
+        assert status["offer"] == offer
         assert (await applicant.post("/api/quota-request", json=body)).status_code == 409
         assert (await applicant.get("/api/export")).json()["quota_request"]["reply"] == approved[
             "reply"
         ]
 
 
-def test_rewards_check_duplicate_github_pause_and_weekly_cap(tmp_path, monkeypatch):
+def test_more_than_twenty_grants_in_one_week_still_require_manual_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr(rewards, "time", lambda: 1_798_200_000.0)
+    accounts = AccountStore(tmp_path / "app.db")
+    try:
+        requests = rewards.QuotaRequests(accounts)
+        for i in range(21):
+            user = accounts.create(f"applicant{i}@example.test", "hash")["user_id"]
+            pending = requests.submit(
+                user, "feedback", "", "体验反馈，建议增加保存成功的提示。", None
+            )
+            assert pending["status"] == "pending"
+            assert accounts.quota(user)["remaining"] == 250_000
+            approved = requests.review(user, pending["revision"], "approved", "", "admin", False)
+            assert approved["status"] == "approved"
+            assert accounts.quota(user)["remaining"] == 250_000 + rewards.REWARD_TOKENS
+        assert requests.queue("pending", 0)["counts"] == {"approved": 21}
+    finally:
+        accounts.close()
+
+
+def test_rewards_check_duplicate_github_and_pause(tmp_path):
     accounts = AccountStore(tmp_path / "app.db")
     try:
         requests = rewards.QuotaRequests(accounts)
@@ -97,13 +119,11 @@ def test_rewards_check_duplicate_github_pause_and_weekly_cap(tmp_path, monkeypat
         with pytest.raises(AccountError, match="请先开放"):
             requests.review(users[2], 1, "approved", "", "admin", True)
         requests.set_enabled(True, "admin")
-        monkeypatch.setattr(rewards, "WEEKLY_LIMIT", 1)
         accounts.delete(users[0])
         assert requests.get(users[0]) is None
-        with pytest.raises(AccountError, match="本周名额已用完"):
-            requests.review(users[2], 1, "approved", "", "admin", True)
         assert requests.get(users[2])["status"] == "pending"
         assert accounts.quota(users[2])["remaining"] == 250_000
+        assert requests.review(users[2], 1, "approved", "", "admin", True)["status"] == "approved"
     finally:
         accounts.close()
 
