@@ -3,12 +3,13 @@
 /* Standalone quota & billing page (/billing). CSP-safe: no inline styles or scripts. */
 const $ = (selector, root = document) => root.querySelector(selector);
 
-const SAFE_BACK_RE = /^\/(ask|bazi|astro|tarot|name|dream|daily|login|privacy)$/;
+const SAFE_BACK_RE = /^\/(ask|bazi|astro|tarot|liuyao|name|dream|daily|login|privacy)$/;
 const BACK_LABELS = {
   "/ask": "问道",
   "/bazi": "八字",
   "/astro": "星盘",
   "/tarot": "塔罗",
+  "/liuyao": "六爻问事",
   "/name": "姓名",
   "/dream": "解梦",
   "/daily": "运势",

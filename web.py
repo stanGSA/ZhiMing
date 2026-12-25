@@ -84,6 +84,7 @@ from ops.replies import ReplyFeed
 from plugins.astro.calculator import SIGN_ZH, SIGNS, julian, natal_chart, position
 from plugins.bazi.calculator import GAN, GAN_WX, WX, compute_bazi, ten_god
 from plugins.direct import birth_inputs
+from plugins.liuyao import Cast, calculate, prepare
 from plugins.name.strokes import UnihanMissing
 from plugins.name.tools import HAN
 from plugins.name.wuge import analyze, element
@@ -139,6 +140,7 @@ PAGES = {
     "bazi": "bazi.html",
     "astro": "astro.html",
     "tarot": "tarot.html",
+    "liuyao": "liuyao.html",
     "name": "name.html",
     "dream": "dream.html",
     "daily": "daily.html",
@@ -147,11 +149,12 @@ SYSTEM_LABELS = {
     "bazi": "八字",
     "astro": "西方占星",
     "tarot": "塔罗",
+    "liuyao": "六爻问事",
     "name": "姓名五格",
     "dream": "解梦",
     "daily": "每日运势",
 }
-# Only these consultations use the birth form; tarot, dreams and names never receive it.
+# Only these consultations use the birth form; tarot, liuyao, dreams and names never receive it.
 BIRTH_SYSTEMS = ("auto", "bazi", "astro", "daily")
 DEMO_UNSUPPORTED = {
     "name": "离线演示不调用模型，姓名解读需切换真实模型。五格笔画与三才可在上方点「推演」直接计算。",
@@ -286,7 +289,7 @@ class BirthInfo(BaseModel):
         )
 
 
-SystemName = Literal["auto", "bazi", "astro", "tarot", "name", "dream", "daily"]
+SystemName = Literal["auto", "bazi", "astro", "tarot", "name", "dream", "daily", "liuyao"]
 
 
 class ReplyReceipt(BaseModel):
@@ -304,6 +307,7 @@ class ChatInput(BaseModel):
     birth: BirthInfo = Field(default_factory=BirthInfo)
     expected_birth_version: int | None = Field(default=None, ge=0)
     spread: Literal["single", "three_card", "decision"] = "three_card"
+    cast: Cast | None = None
     # Positions (0-77) chosen from the face-down deck on the tarot page, in spread order.
     picks: list[int] | None = Field(default=None, max_length=3)
 
@@ -315,12 +319,23 @@ class ChatInput(BaseModel):
         return value.strip()
 
     @model_validator(mode="after")
-    def picks_fit_spread(self):
+    def validate_choices(self):
+        if self.system == "liuyao":
+            if self.cast and self.reading_id:
+                raise ValueError("追问只需指定原解读，不能更换六爻")
+        elif self.cast is not None:
+            raise ValueError("仅六爻问事支持起卦")
         if self.picks is not None and (
             self.system != "tarot" or not valid_picks(self.picks, self.spread)
         ):
             raise ValueError("所选的牌与牌阵不符，请重新选牌")
         return self
+
+
+class OutcomeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str = Field(max_length=2000)
+    previous: str = Field(max_length=2000)
 
 
 class NewInput(BaseModel):
@@ -463,6 +478,9 @@ FIELD_LABELS = {
     "system": "功能",
     "spread": "牌阵",
     "picks": "所选的牌",
+    "cast_at": "起卦时间",
+    "values": "六爻爻值",
+    "note": "事后记录",
     "provider": "体验模式",
     "email": "邮箱",
     "password": "密码",
@@ -1581,7 +1599,7 @@ def create_web_app(
                 result.append(item)
         return result
 
-    def get_session(request: Request, system: str | None = None):
+    def get_session(request: Request, system: str | None = None, *, require_epoch: bool = False):
         session = resolve(request.cookies.get(COOKIE, ""))
         if session is None:
             raise HTTPException(
@@ -1598,6 +1616,13 @@ def create_web_app(
         if selected not in ("auto", *SYSTEM_LABELS):
             raise HTTPException(422, "咨询功能无效")
         context = context_for(session, selected)
+        if (
+            require_epoch
+            and request.headers.get("x-zhiming-session-epoch") != context.runtime.session.id
+        ):
+            raise HTTPException(
+                409, {"code": "session_changed", "message": "对话已更新，请刷新页面后重试。"}
+            )
         session.safety_pending = session.safety_pending or any(
             c.runtime.session.safety_pending for c in family(session)
         )
@@ -1836,6 +1861,15 @@ def create_web_app(
             "chart": session.chart,
             "name_analysis": session.name_analysis,
             "tarot_round": session.tarot_round,
+            "safety_pending": session.runtime.session.safety_pending,
+            "pending_cast": {
+                "question": session.runtime.session.state["question"],
+                "result": session.runtime.session.state["liuyao_result"],
+            }
+            if session.system == "liuyao"
+            and not reading
+            and session.runtime.session.state.get("liuyao_result")
+            else None,
             "history": history,
             "history_total": total,
             "busy": session.lock.locked(),
@@ -1942,6 +1976,30 @@ def create_web_app(
             raise HTTPException(404)
         return {"ok": True}
 
+    @app.post("/api/liuyao")
+    async def preview_cast(body: Cast, request: Request):
+        session = get_session(request, "liuyao", require_epoch=True)
+        available(session)
+        if session.runtime.session.safety_pending:
+            raise HTTPException(409, "请先在对话中确认此刻安全，再继续排卦。")
+        return calculate(body)
+
+    @app.put("/api/readings/{reading_id}/outcome")
+    async def save_outcome(reading_id: str, body: OutcomeInput, request: Request):
+        session = get_session(request, "liuyao", require_epoch=True)
+        available(session)
+        async with session.lock:
+            store = session.runtime.store
+            note = body.note.strip()
+            if not store.save_outcome(session.user_id, reading_id, note, body.previous):
+                saved = store.get_reading(session.user_id, reading_id)
+                if not saved or "liuyao" not in saved["systems_used"]:
+                    raise HTTPException(404, "找不到这份六爻解读。")
+                raise HTTPException(409, "记录已在别处修改，请先复制草稿，再从足迹重新打开。")
+            if session.reading and session.reading["reading_id"] == reading_id:
+                session.reading["outcome_note"] = note
+            return {"outcome_note": note}
+
     @app.post("/api/chat")
     async def chat(body: ChatInput, request: Request):
         row = request.state.reply
@@ -1961,6 +2019,11 @@ def create_web_app(
         owner = session.owner or session
         available(session)
         async with session.lock:
+            # During a safety hold the user must be able to answer without casting.
+            if body.system == "liuyao" and not (
+                body.cast or body.reading_id or session.runtime.session.safety_pending
+            ):
+                raise HTTPException(422, "请提交完整六爻，追问只需指定原解读。")
             saved_target = None
             if body.reading_id:
                 saved_target = session.runtime.store.get_reading(session.user_id, body.reading_id)
@@ -1968,6 +2031,10 @@ def create_web_app(
                     raise HTTPException(404, "找不到这份解读。")
                 if body.system != "auto" and body.system not in saved_target["systems_used"]:
                     raise HTTPException(422, "请在对应功能页面继续这份解读。")
+                if "liuyao" in saved_target["systems_used"] and body.system != "liuyao":
+                    raise HTTPException(422, "请在六爻问事页面追问原卦。")
+            if body.cast and session.reading:
+                raise HTTPException(409, "本次已解读，请刷新查看或重新起问。")
             identity = request.headers.get("x-zhiming-progress", "")
             queue = progress_queue(session, identity)
             session.progress = queue
@@ -2087,10 +2154,16 @@ def create_web_app(
                     session.runtime.session.state["question_message_index"] = len(
                         session.runtime.session.user_messages
                     )
+                    if (
+                        body.system == "liuyao"
+                        and (session.reading or {}).get("reading_id") != body.reading_id
+                    ):
+                        session.messages.clear()
                     session.reading = {
                         "view": body.system,
                         "reading_id": body.reading_id,
                         "question": saved_target["question"],
+                        "outcome_note": saved_target["outcome_note"],
                         "output": saved_target["output_json"],
                         "tarot": saved_target["tarot_json"],
                         "calculations": saved_target.get("calculations_json"),
@@ -2099,7 +2172,8 @@ def create_web_app(
                     }
                     session.runtime.session.birth_binding = None
                     session.runtime.session.birth_version_valid = None
-                    message += f"\n本次只追问历史解读 {body.reading_id}；请先read_reading读取该记录，不要重新计算。"
+                    if body.system != "liuyao":
+                        message += f"\n本次只追问历史解读 {body.reading_id}；请先read_reading读取该记录，不要重新计算。"
                 elif body.system in BIRTH_SYSTEMS:
                     bind_birth(
                         session,
@@ -2124,7 +2198,7 @@ def create_web_app(
                     body.system in DEMO_UNSUPPORTED
                     or (saved_target and body.system in ("bazi", "astro"))
                 ):
-                    # The offline demo only draws tarot; never answer a dream or name with cards.
+                    # Never answer unsupported questions with unrelated tarot cards.
                     row.outcome("demo_unsupported")
                     session.messages.append(
                         {
@@ -2181,6 +2255,8 @@ def create_web_app(
                         }
                     )
                     return {**state(session), "busy": False}
+                if body.system == "liuyao":
+                    prepare(session.runtime, body.message, body.cast, saved_target)
                 # Set on every request, so a choice never carries over to a later question.
                 session.runtime.session.choose_picks(tuple(body.picks) if body.picks else None)
                 try:
@@ -2227,7 +2303,10 @@ def create_web_app(
                             "view": body.system,
                             "reading_id": outcome.data["reading_id"],
                             "question": saved.get("question") if saved else None,
-                            "output": outcome.data["reading"],
+                            "output": saved["output_json"]
+                            if body.system == "liuyao" and saved
+                            else outcome.data["reading"],
+                            "outcome_note": saved["outcome_note"] if saved else "",
                             "tarot": saved.get("tarot_json") if saved else None,
                             "calculations": saved.get("calculations_json") if saved else None,
                             "birth_context": saved.get("birth_context_json") if saved else None,
@@ -2308,6 +2387,7 @@ def create_web_app(
                 "reading_id": reading_id,
                 "question": saved["question"],
                 "output": saved["output_json"],
+                "outcome_note": saved["outcome_note"],
                 "tarot": saved["tarot_json"],
                 "calculations": saved.get("calculations_json"),
                 "birth_context": saved.get("birth_context_json"),
@@ -2366,7 +2446,7 @@ def create_web_app(
     @app.get("/api/history")
     async def history_page(
         request: Request,
-        system: Literal["", "bazi", "astro", "tarot", "name", "dream", "daily"] = "",
+        system: Literal["", "bazi", "astro", "tarot", "name", "dream", "daily", "liuyao"] = "",
         q: str = Query("", max_length=100),
         offset: int = Query(0, ge=0),
         limit: int = Query(20, ge=1, le=50),
@@ -2428,7 +2508,10 @@ def create_web_app(
     def clear_conversation(context):
         """What a new conversation starts with, keeping the runtime and its model client."""
         target = context.runtime.session
-        target.messages = [m for m in target.messages if m["role"] == "system"]
+        if context.system == "liuyao":
+            target.messages = [{"role": "system", "content": context.runtime.system_prompt}]
+        else:
+            target.messages = [m for m in target.messages if m["role"] == "system"]
         target.state.clear()
         target.cache.clear()
         target.user_messages.clear()

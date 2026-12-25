@@ -141,7 +141,9 @@ class Reading(StrictInput):
         ]
         | None
     ) = Field(default=None, description="summary第一句的表态，须与首句一致")
-    question_type: Literal["timing", "decision", "trait", "tarot", "daily", "name", "dream"]
+    question_type: Literal[
+        "timing", "decision", "trait", "tarot", "daily", "name", "dream", "liuyao"
+    ]
     systems_used: list[str] = Field(
         default_factory=list, description="可省略，由代码按本次实际调用的体系自动填入"
     )
@@ -195,7 +197,7 @@ class PatchReadingInput(StrictInput):
         | None
     ) = None
     question_type: (
-        Literal["timing", "decision", "trait", "tarot", "daily", "name", "dream"] | None
+        Literal["timing", "decision", "trait", "tarot", "daily", "name", "dream", "liuyao"] | None
     ) = None
     systems_used: list[str] | None = None
     summary: str | None = Field(default=None, min_length=1, max_length=200)

@@ -6,7 +6,7 @@ import pytest
 from app import create_runtime
 from web import create_web_app
 
-SYSTEMS = ("auto", "bazi", "astro", "tarot", "name", "dream", "daily")
+SYSTEMS = ("auto", "bazi", "astro", "tarot", "liuyao", "name", "dream", "daily")
 HEADERS = {"Origin": "https://testserver", "X-Zhiming-Client": "web"}
 
 

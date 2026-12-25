@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 300" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#94aaa1" stop-opacity=".58"/>
+      <stop offset="1" stop-color="#d3dcd3" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bank" x2="0" y2="1">
+      <stop stop-color="#5a7c72" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#d3dcd3" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="ink" x="-10%" width="120%" y="-10%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency=".035 .06" numOctaves="4" result="noise" seed="18"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="24" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <path id="bird" d="M0 2Q9 2 15 8Q18 1 31 0Q18 4 16 12Q10 5 0 2Z" fill="#46675f"/>
+  </defs>
+
+  <g filter="url(#ink)">
+    <path fill="url(#mist)" d="M-30 69L28 58 77 84 123 32 155 48 189 83 257 104 301 85 353 106 386 95 469 129 540 109 647 162 710 198 710 273H-30ZM868 186L1002 166 1077 127 1122 143 1183 105 1237 88 1283 110 1367 79 1398 91 1459 50 1516 86 1583 33 1640 32V268H868Z"/>
+    <path fill="url(#mist)" d="M-30 48L34 68 120 101 220 119 271 102 336 167 388 149 449 176 591 199V276H-30ZM1000 179L1111 155 1149 163 1283 110 1334 123 1440 84 1506 148 1587 98 1632 82V258H1000Z"/>
+    <path fill="url(#bank)" d="M-22 93L49 119 97 94 154 140 192 133 264 161 432 202 536 216V292H-22ZM1118 228L1238 185 1329 158 1419 166 1471 117 1511 98 1540 114 1566 93 1618 76V298H1118Z"/>
+    <path fill="url(#bank)" d="M-22 122L26 151 50 144 76 175 127 185 182 210 313 249V292H-22ZM1353 246L1450 211 1526 170 1567 180 1628 122V276H1353Z"/>
+  </g>
+  <g opacity=".75">
+    <use href="#bird" transform="translate(384 54) rotate(12) scale(.83)"/>
+    <use href="#bird" transform="translate(420 74) rotate(-12) scale(.63)"/>
+    <use href="#bird" transform="translate(452 44) rotate(5) scale(.48)"/>
+  </g>
+</svg>

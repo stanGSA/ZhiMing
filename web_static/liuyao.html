@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f7f5ed" />
+    <meta name="description" content="知命 · 六爻问事，三钱起卦或手动录入，按原卦追问。" />
+    <title>知命 · 六爻问事</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
+    <link rel="stylesheet" href="/static/theme-liuyao.css" />
+    <script src="/static/liuyao.js" defer></script>
+    <script src="/static/app.js?v=20261225r3" defer></script>
+  </head>
+  <body data-page="liuyao">
+    <header class="zm-header">
+      <div class="wrap zm-bar">
+        <a class="zm-brand" href="/ask" aria-label="知命 · 问道">
+          <span class="zm-mark" aria-hidden="true">知<br />命</span>
+          <span class="zm-wordmark">知命</span>
+        </a>
+        <nav class="zm-nav" aria-label="问道与七术">
+          <a href="/ask">问道</a>
+          <a href="/bazi">八字</a>
+          <a href="/astro">星盘</a>
+          <a href="/tarot">塔罗</a>
+          <a href="/liuyao" aria-current="page">六爻</a>
+          <a href="/name">姓名</a>
+          <a href="/dream">解梦</a>
+          <a href="/daily">运势</a>
+        </nav>
+        <div class="zm-tools">
+          <span class="zm-status" id="connection">正在连接</span>
+          <button class="btn btn-text" id="open-history" type="button">足迹</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <div class="landscape" aria-hidden="true"></div>
+      <div class="wrap yao-wrap">
+        <header class="yao-hero">
+          <h1>六爻问事<span aria-hidden="true">周易</span></h1>
+          <p>一事一问，可写明时间范围，无需生辰。</p>
+        </header>
+        <div class="yao-question">
+          <label for="yao-question">所问之事</label>
+          <input id="yao-question" type="text" autocomplete="off" maxlength="500"
+            placeholder="例如，未来一个月，我该怎样准备这次面试？" required />
+          <button class="btn btn-text" id="reset-cast" type="button">重新起问</button>
+        </div>
+        <p id="original-question" hidden></p>
+        <div class="yao-modes">
+          <div role="group" aria-label="起卦方式" id="cast-mode">
+            <button type="button" data-mode="coins" aria-pressed="true">在线掷钱</button>
+            <button type="button" data-mode="manual" aria-pressed="false">手动录入</button>
+          </div>
+          <details class="yao-help">
+            <summary>如何起卦？</summary>
+            <div>
+              <p>想好一件具体的事。每次同时掷三枚铜钱，记下朝上的面，第一掷记在最下方，依次向上。</p>
+              <p>本页约定正面有字，每枚记 2，背面有纹，每枚记 3。合计为 6 老阴、7 少阳、8 少阴、9 老阳。</p>
+              <p>老阴 × 变阳，老阳 ○ 变阴。少阴、少阳不变。线下若采用不同约定，请按已定的阴阳老少录入。</p>
+            </div>
+          </details>
+        </div>
+        <div class="yao-board">
+          <section class="yao-cast" aria-label="三钱起卦" id="coin-panel">
+            <div class="dial" aria-hidden="true"></div>
+            <p class="toss-kicker" id="toss-step">第一掷 · 初爻</p>
+            <div class="coins" aria-hidden="true"></div>
+            <p class="faces" id="faces" role="status"></p>
+            <button class="btn" type="button" id="toss">掷三枚铜钱</button>
+            <p class="coin-rule">正面「字」记 2　·　背面「纹」记 3</p>
+          </section>
+          <section class="yao-manual" id="manual-panel" aria-label="手动录入" hidden>
+            <p>按投掷顺序填写，点选其他值即可修改。</p>
+            <div id="manual-rows"></div>
+            <label class="field">
+              <span>起卦时间（北京时间，选填）</span>
+              <input id="cast-at" type="datetime-local" min="1901-01-01T00:00" max="2099-12-31T23:59" />
+            </label>
+          </section>
+          <section class="figure" aria-label="成卦进度">
+            <div class="figure-head">
+              <h2>六爻成卦</h2><span id="cast-count">0 / 6</span>
+              <span class="yao-progress" aria-hidden="true"></span>
+            </div>
+            <ol id="figure-lines" aria-label="自下而上，第一掷为初爻"></ol>
+            <p class="figure-tip" id="figure-tip" role="status"></p>
+          </section>
+        </div>
+        <section id="hexagrams" aria-label="排卦结果" hidden>
+          <div id="hex-pair"></div>
+          <p id="moving" role="status"></p>
+          <details id="more-facts">
+            <summary>查看纳甲、六亲与世应</summary>
+            <p id="calendar"></p>
+            <table id="najia"></table>
+            <p>世代表自身，应代表对方或外部条件。六亲按本卦宫五行确定，只列动爻所化。月建按节气，日辰按北京时间零点换日。</p>
+          </details>
+        </section>
+        <div class="cast-actions" hidden>
+          <button type="button" class="btn btn-primary" id="interpret">解读此卦</button>
+          <span id="interpret-hint"></span>
+        </div>
+        <p id="cast-error" role="alert" hidden></p>
+        <div id="answers" hidden>
+          <div>
+            <section class="reading" id="reading" aria-labelledby="reading-title">
+              <div class="reading-head">
+                <h3 id="reading-title">此卦解读</h3>
+                <button class="btn btn-text" id="copy-reading" type="button" hidden>复制</button>
+              </div>
+              <div class="reading-content" id="reading-content"></div>
+            </section>
+            <form id="journal" hidden>
+              <label for="outcome">事后记一笔</label>
+              <textarea id="outcome" rows="3" maxlength="2000" placeholder="后来发生了什么？哪些判断需要调整？"></textarea>
+              <div>
+                <span id="save-status" role="status">随本卦保存，不参与解读。</span>
+                <button type="submit" class="btn btn-ghost" id="save-outcome">保存记录</button>
+              </div>
+            </form>
+          </div>
+          <aside>
+            <section class="dialog" id="dialog" aria-labelledby="dialog-title">
+              <header class="dialog-head">
+                <span class="dialog-seal" aria-hidden="true">问</span>
+                <div class="dialog-heading">
+                  <h2 id="dialog-title">就此卦追问</h2>
+                  <p>沿用原卦，不再掷钱</p>
+                </div>
+                <span class="dialog-live" data-live>正在连接</span>
+              </header>
+              <div class="messages" id="messages" role="log" aria-live="polite"></div>
+              <form class="composer" id="chat-form">
+                <label for="message" class="sr-only">追问</label>
+                <div class="composer-box">
+                  <textarea id="message" rows="1" maxlength="4000" placeholder="还有什么想问的？"></textarea>
+                  <button class="btn btn-primary composer-send" id="send" type="submit">追问</button>
+                </div>
+                <span class="hint" id="input-hint"></span>
+              </form>
+            </section>
+          </aside>
+        </div>
+      </div>
+    </main>
+    <footer class="zm-footer">
+      <div class="wrap zm-bar">
+        <p>卦象供自我反思，重要决定请依据现实信息。</p>
+        <div class="zm-controls">
+          <label class="zm-mode"
+            >体验模式<select id="provider">
+              <option value="configured">真实模型</option>
+              <option value="demo">离线演示</option>
+            </select></label
+          >
+          <button class="btn btn-text" id="new-chat" hidden type="button">开启新对话</button>
+          <button class="btn btn-text" id="forget" type="button">清除我的记录</button>
+          <a class="btn btn-text" href="/billing">额度与充值</a>
+          <a class="btn btn-text" href="/privacy">隐私说明</a>
+          <a class="btn btn-text" href="https://github.com/stanGSA/ZhiMing" target="_blank" rel="noopener noreferrer">开源源码 (AGPL-3.0)</a>
+        </div>
+      </div>
+    </footer>
+
+  </body>
+</html>

@@ -12,6 +12,7 @@ const SYSTEM_NAMES = {
   bazi: "八字",
   astro: "星盘",
   tarot: "塔罗",
+  liuyao: "六爻问事",
   name: "姓名",
   dream: "解梦",
   daily: "运势",
@@ -286,7 +287,7 @@ function formatShanghaiTime(seconds) {
   });
 }
 
-const BILLING_FROM_RE = /^\/(ask|bazi|astro|tarot|name|dream|daily|login|privacy)$/;
+const BILLING_FROM_RE = /^\/(ask|bazi|astro|tarot|liuyao|name|dream|daily|login|privacy)$/;
 
 function billingUrl() {
   const path = location.pathname;
@@ -792,7 +793,7 @@ function injectChrome() {
   $$('a[href="/billing"]').forEach((link) => {
     link.href = targetBilling;
   });
-  if ($("#dialog")) document.body.append(askFab());
+  if ($("#dialog") && PAGE !== "liuyao") document.body.append(askFab());
 }
 
 /* The dialogue window may sit below the fold; a floating button brings it back into view. */
@@ -1074,7 +1075,7 @@ function confirmReply(receipt, result) {
 async function send({ message, extra = {} }, birth) {
   ++localStateEpoch;
   clearTimeout(refreshTimer);
-  if (!state.messages.some((item) => (item.system || "auto") === SYSTEM))
+  if (!state.messages.some((item) => (item.system || "auto") === SYSTEM) && !followupReadingId)
     $("#messages").replaceChildren();
   showMessage({ role: "user", text: message });
   showThinking();
@@ -1141,7 +1142,7 @@ async function send({ message, extra = {} }, birth) {
     setBusy(false);
     toast(error.message);
     if (isQuotaExhausted) notifyQuotaExhausted();
-    page.onSendFailed?.();
+    page.onSendFailed?.(error);
     if (error.code === "session_changed") await refresh();
     await handleBirthError(error);
   } finally {
@@ -1160,7 +1161,7 @@ function initComposer() {
     const composed = page.compose ? page.compose(text) : text ? { message: text } : null;
     if (!composed) return;
     if ($("#birth-form") && !validateBirth()) return;
-    await send(composed, $("#birth-form") ? birthInfo() : state.birth);
+    await send(composed, $("#birth-form") ? birthInfo() : PAGE === "liuyao" ? undefined : state.birth);
   });
   $("#message").addEventListener("input", fitComposer);
   $("#message").addEventListener("keydown", (event) => {
@@ -1286,9 +1287,12 @@ function renderReading(reading, fresh = false) {
         details.append(node("h4", "reading-subheading", section.title), node("p", "reading-section", section.body));
       addList(details, "可行之事", response.output.advice);
       addList(details, "解读依据", response.output.evidence?.map((item) => item.reading));
+      if (response.output.safety?.flag && response.output.safety.note)
+        details.append(node("p", "reading-confidence", response.output.safety.note));
     }
     content.append(details);
   }
+  if (PAGE === "liuyao") return; // The visible chart is already pinned to its own composer.
   if ($("#chat-form")) {
     const resume = button(followupReadingId === reading.reading_id ? "正在追问这份解读" : "继续这份解读", "btn btn-tag");
     resume.setAttribute("data-lock", "");
@@ -1314,6 +1318,7 @@ async function copyReading() {
   const sections = output.sections || [];
   const text = [
     "知命 · 此间解读",
+    ...(currentReading.calculations?.liuyao_result ? [currentReading.question] : []),
     output.summary,
     ...sections.map((item, index) => `${index + 1}. ${item.title}\n${item.body}`),
     ...(sections.length ? [] : output.evidence.map((item) => item.reading)),
@@ -1378,10 +1383,23 @@ function historyRow(item) {
 
 async function openReading(readingId) {
   try {
-    renderReading(await api(`/api/readings/${encodeURIComponent(readingId)}`));
+    if (busy) return;
+    const reading = await api(`/api/readings/${encodeURIComponent(readingId)}`);
+    if (busy) return;
+    const target = reading.output.systems_used?.[0];
+    if (PAGE === "liuyao" || target === "liuyao") {
+      if (page.leave && !(await page.leave())) return;
+      if (PAGE !== target && SYSTEM_NAMES[target]) {
+        location.assign(`/${target}?reading_id=${encodeURIComponent(readingId)}`);
+        return;
+      }
+    }
+    renderReading(reading);
     closeDrawer();
-    ($("#reading") || $("main")).scrollIntoView({ behavior: "smooth", block: "start" });
-    toast("正在查看历史解读；当前对话保持不变。");
+    ($("#original-question") || $("#reading") || $("main")).scrollIntoView({
+      behavior: REDUCED_MOTION.matches ? "instant" : "smooth", block: "start",
+    });
+    toast(PAGE === "liuyao" ? "已恢复原卦，可继续追问。" : "正在查看历史解读；当前对话保持不变。");
   } catch (error) {
     toast(error.message);
   }
@@ -1525,6 +1543,11 @@ function applyState(next, first = false, background = false, fresh = false) {
   const replaced = background && next.session_epoch && state?.session_epoch !== next.session_epoch;
   if (!first && !replaced && state && (next.session_revision ?? 0) < (state.session_revision ?? 0)) return;
   ++localStateEpoch;
+  if (replaced && PAGE === "liuyao") {
+    page.onNewSession();
+    currentReading = null;
+    $("#message").value = "";
+  }
   const oldVersion = state?.birth_version;
   const preview = background && currentReading?.historical
     && next.history.some((item) => item.reading_id === currentReading.reading_id)
@@ -1613,25 +1636,24 @@ async function startNew(provider) {
   if (busy && state) return;
   ++localStateEpoch;
   clearTimeout(refreshTimer);
-  page.onNewSession?.();
   setBusy(true);
   try {
-    applyState(
-      await (state
-        ? api("/api/new", { method: "POST", body: JSON.stringify({ provider, system: SYSTEM }) })
-        : api(`/api/session?provider=${encodeURIComponent(provider)}`)),
-    );
+    const next = state
+      ? await api("/api/new", { method: "POST", body: JSON.stringify({ provider, system: SYSTEM }) })
+      : await api(`/api/session?provider=${encodeURIComponent(provider)}`);
+    page.onNewSession?.({ switching: provider !== state?.provider });
+    applyState(next);
     followupReadingId = null;
     if ($("#message")) $("#message").value = "";
     toast(
-      provider === "demo"
-        ? "已切换离线演示：支持历法排盘、塔罗、五格与流日计算。"
+      next.provider === "demo" && next.account
+        ? "已切换离线演示：支持历法排盘、塔罗、六爻、五格与流日计算。"
         : "新的对话已开启，旧解读可在「足迹」中回看。",
     );
   } catch (error) {
     if ($("#provider")) $("#provider").value = state?.provider || "configured";
     setBusy(false);
-    if ($("#provider")) $("#provider").disabled = false;
+    if ($("#provider") && !state) $("#provider").disabled = false;
     toast(error.message);
   }
 }
@@ -1639,7 +1661,13 @@ async function startNew(provider) {
 function wireControls() {
   $("#open-history")?.addEventListener("click", openDrawer);
   $("#new-chat")?.addEventListener("click", () => startNew(state.provider));
-  $("#provider")?.addEventListener("change", (event) => startNew(event.target.value));
+  $("#provider")?.addEventListener("change", async (event) => {
+    if (page.canSwitch && !(await page.canSwitch())) {
+      event.target.value = state.provider;
+      return;
+    }
+    startNew(event.target.value);
+  });
   $("#forget")?.addEventListener("click", forgetRecords);
   $("#copy-reading")?.addEventListener("click", copyReading);
   $("#history-search").addEventListener("input", () => {
@@ -3007,7 +3035,7 @@ function renderRecent(history) {
     empty.innerHTML =
       '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 4h14l6 6v18H6z" /><path d="M20 4v6h6M10.5 15h11M10.5 19.5h11M10.5 24h6.5" /></svg>';
     empty.append(
-      node("span", "", "还没有提问记录。录入生辰后，从任意一门进入发问，解读会留在这里。"),
+      node("span", "", "还没有提问记录。从任意一门进入发问，解读会留在这里。"),
     );
     list.append(empty);
     return;
@@ -4172,6 +4200,7 @@ function renderDaily(reading) {
 /* ---------- Page modules ---------- */
 
 const PAGES = {
+  liuyao: PAGE === "liuyao" ? createLiuyaoPage() : null,
   ask: {
     onState(next, first) {
       renderProfile(next.birth, !first && !$("#birth-details").hidden);
@@ -4455,9 +4484,19 @@ function init() {
       if (notice) toast(notice);
       else if (!next.account && remembered("zhiming.account")) sessionExpired();
       if ((wanted === "demo" || (wanted === "configured" && next.account)) && next.provider !== wanted)
-        startNew(wanted);
+        await startNew(wanted);
       if (params.get("reading_id") && $("#chat-form")) {
-        const reading = await api(`/api/readings/${encodeURIComponent(params.get("reading_id"))}`);
+        let reading;
+        try {
+          reading = await api(`/api/readings/${encodeURIComponent(params.get("reading_id"))}`);
+        } catch (error) {
+          toast(error.message);
+          return;
+        }
+        if (!reading.output.systems_used.includes(SYSTEM)) {
+          toast("请从对应栏目打开这份解读。");
+          return;
+        }
         followupReadingId = reading.reading_id;
         renderReading(reading);
         toast("后续问题已绑定所选历史解读。");

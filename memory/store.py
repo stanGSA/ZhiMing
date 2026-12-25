@@ -69,6 +69,7 @@ class Store:
                 # Week 5: the cross-system table as computed when the reading was saved, so a
                 # later weight or rule change never rewrites what an old reading said.
                 ("merge_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("outcome_note", "TEXT NOT NULL DEFAULT ''"),
                 ("birth_context_json", "TEXT NOT NULL DEFAULT '{}'"),
             ):
                 if name not in columns:
@@ -327,6 +328,15 @@ class Store:
             for row in rows
         ]
 
+    def save_outcome(self, user_id, reading_id, note, previous):
+        with self.db:
+            updated = self.db.execute(
+                "UPDATE readings SET outcome_note=? WHERE user_id=? AND reading_id=? "
+                "AND outcome_note=? AND json_extract(calculations_json, '$.liuyao_result') IS NOT NULL",
+                (note, user_id, reading_id, previous),
+            )
+        return updated.rowcount == 1
+
     def save_response(self, session, output: dict) -> str:
         import uuid
 
@@ -568,6 +578,7 @@ class Store:
                     "question": reading["question"],
                     "systems_used": reading["systems_used"],
                     "output": reading["output_json"],
+                    "outcome_note": reading["outcome_note"],
                     "tarot": reading["tarot_json"],
                     "calculations": reading["calculations_json"],
                     "birth_context": reading["birth_context_json"],

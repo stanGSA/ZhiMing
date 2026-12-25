@@ -399,12 +399,12 @@ body[data-page="login"] :focus-visible {
   stroke-width: 0.6;
 }
 
-/* 底部六术索引条 */
+/* 底部七术索引条 */
 .arts-bar {
   position: relative;
   z-index: 2;
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   border-top: 1px solid var(--line);
   padding-top: 16px;
   gap: 8px;
@@ -433,6 +433,7 @@ body[data-page="login"] :focus-visible {
   letter-spacing: 0.22em;
 }
 .arts-bar small {
+  overflow-wrap: anywhere;
   font-family: var(--font-latin);
   font-size: 9.5px;
   letter-spacing: 0.16em;
@@ -837,10 +838,10 @@ body[data-page="login"] :focus-visible {
     max-width: 340px;
   }
   .arts-bar {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     row-gap: 14px;
   }
-  .arts-bar a:nth-child(3n) {
+  .arts-bar a:nth-child(4n) {
     border-right: 0;
   }
   .panel {

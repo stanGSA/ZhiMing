@@ -757,6 +757,7 @@ def common_tools(store, kb: KnowledgeBase, mode: str = "single", reviewer=None) 
         if "tensions" in stored:
             session.state["merge_snapshot"] = stored
         result["merge"] = model_view(stored) if "tensions" in stored else None
+        result.pop("outcome_note", None)  # Private post-reading journal, never model context.
         return {"reading": result}
 
     def validate_submit(args, session, *, raw_draft: dict | None = None):
