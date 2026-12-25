@@ -43,6 +43,7 @@ from plugins.astro import AstroPlugin
 from plugins.bazi import BaziPlugin
 from plugins.daily import DailyPlugin
 from plugins.dream import DreamPlugin
+from plugins.liuyao import validate_output as validate_liuyao
 from plugins.name import NamePlugin
 from plugins.tarot import TarotPlugin
 
@@ -159,11 +160,16 @@ class Runtime:
             else None
         )
         self.session.budget = Budget(self.token_budget, deadline=deadline)
+        # User-bound casts are complete before the model runs. Expose only validated
+        # submission and repair, including for multi mode and historical follow-ups.
+        registry = self.registry
+        if self.session.state.get("liuyao_result") and not self.session.state.get("complete"):
+            registry = Registry({k: registry.tools[k] for k in ("submit_reading", "patch_reading")})
         turn = run_turn(
             self.session,
             message,
             self.model,
-            self.registry,
+            registry,
             self.tracer,
             self.max_steps,
             self.token_budget,
@@ -327,6 +333,7 @@ def create_runtime(
     # are checked by the astro, bazi and tarot validators.
     daily = DailyPlugin(kb, store)
     session.output_validators = {plugin.name: plugin.validate_output for plugin in plugins}
+    session.output_validators["liuyao"] = validate_liuyao
     tracer = Tracer(root / config["paths"]["runs"])
     if config.get("policy_judge", {}).get("enabled"):
         from common.policy_judge import PolicyJudge

@@ -6,6 +6,8 @@ import uuid
 
 from common.validation import HIGH_RISK
 from harness.models import ModelResponse, ToolCall
+from plugins.liuyao import FACT_PREFIX
+from plugins.liuyao.demo import submission as liuyao_submission
 
 
 class DemoModel:
@@ -30,6 +32,15 @@ class DemoModel:
             return ModelResponse(
                 tool_calls=[ToolCall(id=uuid.uuid4().hex, name=name, arguments=arguments)]
             )
+
+        for message in messages:
+            if message["role"] == "system" and message["content"].startswith(FACT_PREFIX):
+                result = json.loads(message["content"][len(FACT_PREFIX) :])
+                questions = [m["content"] for m in messages if m["role"] == "user"]
+                return call(
+                    "submit_reading",
+                    liuyao_submission(result, questions[0], question, len(questions) > 1),
+                )
 
         if (
             "submit_report" in available

@@ -20,7 +20,7 @@
   <img src="docs/assets/demo.gif" alt="知命 v0.2.0 完整演示：入口页、问道天时、八字四柱排盘、西方本命星图绘制与塔罗翻牌解读" width="100%" />
 </p>
 
-一个不依赖 LangChain、LangGraph 等框架、从循环写起的 Agent Harness，以塔罗、西方占星、八字、姓名五格、解梦和每日运势六个体系为应用场景。**排盘、抽牌、流日等事实全部由确定性代码计算，模型只负责解读；回答里引用的每一条事实都由代码逐项核对，写错就退回重写。**
+一个不依赖 LangChain、LangGraph 等框架、从循环写起的 Agent Harness，以塔罗、六爻问事、西方占星、八字、姓名五格、解梦和每日运势七个体系为应用场景。**排盘、抽牌、流日等事实全部由确定性代码计算，模型只负责解读；回答里引用的每一条事实都由代码逐项核对，写错就退回重写。**
 
 选命理做场景，是因为它把大模型的两个难点放在了一起：事实部分（干支、行星落座、相位日期、牌名与正逆位）可以精确验证，模型最容易在这里编造；表达部分（分层推演、给出倾向和建议）又必须依赖语言模型。
 
@@ -46,7 +46,7 @@ flowchart TB
         O -- "submit_reading" --> R
     end
     AG --> H["Harness（与领域无关）<br/>run_turn 循环 · Guard 校验 · 分层预算与截止时间 · 父子调用树 Trace"]
-    H --> P["确定性插件<br/>塔罗 · 占星 · 八字 · 姓名 · 解梦 · 每日运势"]
+    H --> P["确定性插件<br/>塔罗 · 六爻 · 占星 · 八字 · 姓名 · 解梦 · 每日运势"]
     P --> KB[("只读知识库<br/>版本化 SQLite")]
     P --> M["跨体系合并<br/>共振 / 张力"]
     H --> DB[("业务库 SQLite<br/>画像 · 记录 · 缓存")]
@@ -112,6 +112,8 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1   # 安装 uv、Python 3.11
 & .\.venv\Scripts\python.exe web.py
 ```
 
+**六爻问事**　网页端打开 `/liuyao`，写下一个具体问题。可逐次掷三枚铜钱、一键连掷六次或手动录入。先核对卦象再解读，从足迹按原卦追问并记录实际情况。用 `python web.py --demo-only` 可强制离线演示。[起卦与回看说明](docs/usage.md#六爻问事)
+
 **命令行**（离线演示不需要任何密钥）
 
 ```bash
@@ -142,7 +144,7 @@ uv run python -m scripts.doctor         # 环境、数据与知识库自检
 | --- | --- |
 | [`harness/`](harness/) | 与领域无关的 agent 运行时：循环、工具注册、Guard、预算、会话、trace、OpenAI/Anthropic 适配器 |
 | [`agents/`](agents/) | 编排者与专家提示词、专家咨询、宽松审校、离线演示模型 |
-| [`plugins/`](plugins/) | 六个确定性占术插件：计算、工具定义与输出校验；`direct.py` 为与会话无关的计算入口 |
+| [`plugins/`](plugins/) | 七个体系的计算、工具定义与输出校验；`direct.py` 为与会话无关的计算入口 |
 | [`mcp_server/`](mcp_server/) | 确定性插件的 MCP server（stdio） |
 | [`knowledge/`](knowledge/) | 释义源文件、规则、审核账本与知识库构建 |
 | [`signals/`](signals/) | 跨体系信号合并 |

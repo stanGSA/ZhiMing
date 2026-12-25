@@ -19,7 +19,7 @@
   <img src="docs/assets/demo.gif" alt="ZhiMing v0.2.0 interactive demo: Entry Portal, Ask Hall Almanac, Deterministic BaZi Four Pillars, Western Natal Chart, and Tarot Flip & Verifiable Reading" width="100%" />
 </p>
 
-**ZhiMing** is a **framework-free LLM agent harness** written from scratch in Python (no LangChain, no LangGraph), built around six deterministic domain plugins: **Tarot, Western Astrology, BaZi (Chinese Four Pillars), Chinese Onomancy (Wuge), Dream Interpretation, and Daily Fortune**.
+**ZhiMing** is a **framework-free LLM agent harness** written from scratch in Python (no LangChain, no LangGraph), built around seven deterministic domain plugins: **Tarot, Liu Yao, Western Astrology, BaZi (Chinese Four Pillars), Chinese Onomancy (Wuge), Dream Interpretation, and Daily Fortune**.
 
 **Every symbolic fact—ephemeris longitudes, house cusps, solar terms, stems/branches, and drawn cards—is computed by deterministic code. The LLM only synthesizes the reading, and every fact and `ref_id` cited in its answer is verified item-by-item by code; hallucinations are rejected and rewritten.**
 
@@ -53,7 +53,7 @@ flowchart TB
         O -- "submit_reading" --> R
     end
     AG --> H["Domain-Agnostic Harness<br/>run_turn Loop · Guard-before-Cache · Hierarchical Budget & Deadlines · Call Tree Trace"]
-    H --> P["Deterministic Plugins<br/>Tarot · Astrology · BaZi · Name · Dream · Daily"]
+    H --> P["Deterministic Plugins<br/>Tarot · Liu Yao · Astrology · BaZi · Name · Dream · Daily"]
     P --> KB[("Read-Only Knowledge Base<br/>Versioned SQLite + FTS5")]
     P --> M["Cross-System Merge<br/>Resonance / Tension"]
     H --> DB[("App Database (SQLite WAL)<br/>Profiles · Readings · Caches")]

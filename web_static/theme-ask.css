@@ -962,7 +962,7 @@ body[data-page="ask"] .btn-ghost:not(:disabled):hover {
   font-size: 15px;
 }
 
-/* ---------- 六术 3×2 卡片 ---------- */
+/* ---------- 七术 ---------- */
 .section {
   padding: 76px 0 0;
 }
@@ -1006,6 +1006,13 @@ body[data-page="ask"] .btn-ghost:not(:disabled):hover {
   border-radius: 2px;
   color: var(--ink);
   transition: all 0.22s ease;
+}
+@media (min-width: 681px) {
+  .art[data-art="liuyao"] {
+    grid-column: 1 / -1;
+    background: linear-gradient(95deg, var(--surface) 35%, transparent 90%),
+      url("/static/yao-hills.svg") right bottom / 70% 100% no-repeat var(--surface);
+  }
 }
 .art::after {
   content: "";

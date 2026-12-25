@@ -4,7 +4,7 @@
 const $ = (selector) => document.querySelector(selector);
 const tabs = Array.from(document.querySelectorAll(".gate-tab"));
 const params = new URLSearchParams(location.search);
-const NEXT = /^\/(ask|bazi|astro|tarot|name|dream|daily)$/.test(params.get("next") || "")
+const NEXT = /^\/(ask|bazi|astro|tarot|liuyao|name|dream|daily)$/.test(params.get("next") || "")
   ? params.get("next")
   : "/ask";
 let mode = "login";
