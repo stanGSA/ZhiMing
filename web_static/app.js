@@ -340,7 +340,9 @@ function renderComposerQuotaBar() {
   bar.hidden = false;
 }
 
+let inbox;
 function renderAccount() {
+  inbox.bind(state?.inbox_key);
   const chip = $("#account-button");
   if (!chip) return;
   chip.textContent = state?.account ? state.account.email : "登录";
@@ -789,6 +791,7 @@ function injectChrome() {
   chip.setAttribute("aria-haspopup", "dialog");
   chip.addEventListener("click", () => openAccount());
   $(".zm-tools")?.append(chip);
+  inbox = createInbox();
   const targetBilling = billingUrl();
   $$('a[href="/billing"]').forEach((link) => {
     link.href = targetBilling;

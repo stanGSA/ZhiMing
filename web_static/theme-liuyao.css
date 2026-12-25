@@ -438,14 +438,6 @@ main { position: relative; isolation: isolate; }
 }
 @media (max-width: 480px) {
   .zm-header .zm-wordmark { display: none; }
-  .zm-header .zm-tools:has(.signed) {
-    display: grid;
-    grid-template-columns: auto auto minmax(0,1fr) auto;
-    gap: 0 8px;
-  }
-  .zm-tools .signed { justify-self: end; max-width: 100%; }
-  .zm-header .quota-badge { grid-column: 3 / -1; grid-row: 2; justify-self: end; }
-  .zm-header .quota-recharge-btn { padding: 4px 7px; font-size: 11px; }
 }
 @media (max-width: 375px) {
   .hex h3 { font-size: 16px; letter-spacing: 0; }

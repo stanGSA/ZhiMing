@@ -629,3 +629,38 @@
   padding: 0.45rem;
   resize: vertical;
 }
+
+/* 站内通知 */
+#notifications { max-width: 100%; overflow-wrap: anywhere; }
+#notifications :is(fieldset,form) { min-width: 0; margin: 0; border: 0; padding: 0; }
+#notifications #mail-fields, #mail-picker, #mail-list, #mail-log, #mail-confirm {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 16px;
+}
+#notifications :is(#mail-confirm,#mail-fields,#mail-log) {
+  border: 1px solid var(--line); background: var(--surface); padding: clamp(14px, 2vw, 24px);
+}
+.mail-row, #mail-selected { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.mail-row { justify-content: space-between; }
+.mail-row .btn-row { gap: 8px; }
+.mail-options { display: grid; gap: 12px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+#notifications .field { min-width: 0; }
+#notifications .field small, .mail-audience legend { color: var(--muted); font-size: 13px; }
+#notifications .mail-audience { background: var(--surface-2); padding: 10px 14px 14px; }
+#mail-picker { margin-top: 12px; gap: 9px; }
+#mail-query { min-width: 0; flex: 1; border: 1px solid var(--line); background: var(--surface); color: var(--ink); padding: 10px; }
+#mail-results { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); max-height: 196px; overflow-y: auto; }
+#mail-results label { min-height: 40px; }
+#mail-results span { min-width: 0; }
+#mail-selected button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+#notifications textarea { display: block; width: 100%; padding: 12px; min-height: 110px; line-height: 1.7; resize: vertical; color: inherit; background: var(--surface); border: 1px solid var(--line); }
+.mail-paper { padding: 18px; background: var(--surface-2); border-left: 3px solid var(--accent-2); }
+.mail-paper h3, .mail-record h4 { margin: 8px 0; font-family: var(--display); font-size: 20px; }
+.mail-paper p { white-space: pre-wrap; line-height: 1.85; margin-bottom: 12px; }
+#mail-link { color: var(--accent-2); }
+.mail-record { border-bottom: 1px solid var(--line); padding-bottom: 14px; }
+.mail-record button { color: var(--critical); }
+#mail-reach { font-weight: 600; max-height: 12em; overflow-y: auto; }
+@media (max-width: 480px) {
+  .mail-options { grid-template-columns: 1fr; }
+  #mail-presets .btn { font-size: 13px; padding-inline: 8px; }
+}

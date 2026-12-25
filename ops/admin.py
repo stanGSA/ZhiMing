@@ -41,6 +41,7 @@ from pydantic import (
 from harness.metering import ConcurrencyGate
 from memory.accounts import AccountStore, username_key
 from memory.costs import SettingsError
+from memory.inbox import ConfirmSend, Draft
 from memory.quota_requests import QuotaRequests
 from ops.replies import ReplyFeed
 
@@ -469,6 +470,27 @@ def install(app: FastAPI, ctx: AdminContext) -> None:
         admin = admin_of(request)
         known(user_id)
         ctx.accounts().set_suspended(user_id, None, admin)
+        return {"ok": True}
+
+    @app.post("/api/admin/notifications/preview")
+    async def preview_notice(body: Draft, admin: str = Depends(require_admin)):
+        return ctx.accounts().inbox.preview(admin, body)
+
+    @app.post("/api/admin/notifications")
+    async def send_notice(body: ConfirmSend, admin: str = Depends(require_admin)):
+        return ctx.accounts().inbox.send(admin, body)
+
+    @app.get("/api/admin/notifications")
+    async def notification_history(
+        request: Request, before: int = Query(2**63 - 1, ge=1, le=2**63 - 1)
+    ):
+        admin_of(request)
+        return ctx.accounts().inbox.history(before)
+
+    @app.post("/api/admin/notifications/{notice_id}/withdraw")
+    async def withdraw_notice(notice_id: int, admin: str = Depends(require_admin)):
+        if not 0 < notice_id < 2**63 or not ctx.accounts().inbox.withdraw(admin, notice_id):
+            raise HTTPException(404, "找不到这条通知。")
         return {"ok": True}
 
     @app.get("/api/admin/quota-requests")

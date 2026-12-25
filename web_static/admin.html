@@ -7,8 +7,9 @@
     <title>知命 · 管理台</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/base.css?v=20261127r7" />
-    <link rel="stylesheet" href="/static/theme-admin.css?v=20261216r2" />
-    <script src="/static/admin.js?v=20261225r1" defer></script>
+    <link rel="stylesheet" href="/static/theme-admin.css?v=20261225r4" />
+    <script src="/static/admin-notifications.js?v=20261225r4" defer></script>
+    <script src="/static/admin.js?v=20261225r4" defer></script>
   </head>
   <body data-page="admin">
     <header class="zm-header">
@@ -26,6 +27,7 @@
           <a href="#controls">费用控制</a>
           <a href="#accounts">账号</a>
           <a href="#quota-requests">额度申请</a>
+          <a href="#notifications">站内通知</a>
           <a href="#afdian">爱发电</a>
           <a href="#system">系统</a>
         </nav>
@@ -240,6 +242,80 @@
           <button class="btn btn-ghost" id="quota-request-prev" type="button" disabled>上一页</button>
           <button class="btn btn-ghost" id="quota-request-next" type="button" disabled>下一页</button>
         </div>
+      </section>
+
+      <section id="notifications" class="adm-section" aria-labelledby="notices-title">
+        <div class="adm-section-head">
+          <h2 id="notices-title">站内通知</h2>
+          <p class="adm-hint">仅在站内铃铛提醒，不发送邮件，不调整账号额度。</p>
+        </div>
+        <div class="mail-row">
+          <h3 id="mail-mode" tabindex="-1">新建通知</h3>
+          <button id="mail-history" type="button" class="btn btn-text">发送记录</button>
+        </div>
+        <p role="status" id="mail-status" class="adm-hint" hidden></p>
+        <form id="mail-form">
+          <fieldset id="mail-fields">
+            <div class="mail-row">
+              <span>通知示例</span>
+              <div class="btn-row" id="mail-presets">
+                <button type="button" class="btn btn-tag">功能上线</button>
+                <button type="button" class="btn btn-tag">停机维护</button>
+                <button type="button" class="btn btn-tag">个人通知</button>
+              </div>
+            </div>
+            <fieldset class="mail-audience">
+              <legend>接收范围</legend>
+              <div class="mail-row">
+                <label class="check"><input type="radio" name="audience" value="all" checked />全部注册账号</label>
+                <label class="check"><input type="radio" name="audience" value="selected" />指定账号</label>
+                <span id="mail-count" class="adm-hint" role="status"></span>
+              </div>
+              <div id="mail-picker" hidden>
+                <div class="mail-row">
+                  <input type="search" id="mail-query" maxlength="32" placeholder="搜索注册账号" aria-label="搜索通知接收账号" />
+                  <button type="button" class="btn btn-ghost" id="mail-search">搜索</button>
+                </div>
+                <div id="mail-results"></div>
+                <button type="button" class="btn btn-text" id="mail-next" hidden>加载更多账号</button>
+                <div id="mail-selected" aria-label="已选账号"></div>
+              </div>
+            </fieldset>
+            <div class="mail-options">
+              <label class="field"><span>通知类型</span><select id="mail-kind">
+                <option>功能更新</option><option>系统公告</option><option>账号消息</option>
+              </select></label>
+              <label class="field"><span>站内入口</span><select id="mail-dest">
+                <option value="">不添加</option><option value="/liuyao">六爻问事</option><option value="/quota-request">额度申请</option>
+              </select></label>
+            </div>
+            <label class="field"><span>标题 <small id="mail-title-count"></small></span>
+              <input id="mail-title" autocomplete="off" maxlength="40" required placeholder="一句话说清通知内容" /></label>
+            <label class="field"><span>正文 <small id="mail-body-count"></small></span>
+              <textarea id="mail-body" maxlength="300" rows="5" required placeholder="写下需要告知用户的内容"></textarea></label>
+            <div class="mail-row"><small class="adm-hint">发送前请核对收件人和内容。</small>
+              <button type="submit" id="mail-preview" class="btn btn-primary">预览并发送</button></div>
+          </fieldset>
+        </form>
+        <div id="mail-confirm" hidden>
+          <p id="mail-reach"></p>
+          <article class="mail-paper">
+            <span class="adm-hint" id="mail-type"></span>
+            <h3 id="mail-subject"></h3>
+            <p id="mail-content"></p>
+            <span id="mail-link"></span>
+          </article>
+          <div class="btn-row">
+            <button type="button" id="mail-back" class="btn btn-ghost">返回修改</button>
+            <button type="button" id="mail-send" class="btn btn-primary">确认发送</button>
+          </div>
+        </div>
+        <div id="mail-log" hidden>
+          <p class="adm-hint">打开详情或主动标为已读的账号计入已读人数。</p>
+          <div id="mail-list"></div>
+          <button type="button" id="mail-more" class="btn btn-ghost" hidden>更早的通知</button>
+        </div>
+        <p role="alert" id="mail-error" class="adm-critical" hidden></p>
       </section>
 
       <section id="afdian" class="adm-section" aria-labelledby="afdian-title">

@@ -23,9 +23,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from memory.costs import CostControl
+from memory.inbox import Inbox
 
 # Bump when the privacy notice (web_static/privacy.html) changes in substance.
-PRIVACY_VERSION = "2026-12-02"
+PRIVACY_VERSION = "2026-12-25"
 FREE_TOKENS = 250_000
 REGISTRATION_WINDOW = 7 * 24 * 3600
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -211,6 +212,7 @@ class AccountStore:
                 (secrets.token_hex(32),),
             )
         self.costs = CostControl(self.db, cost_defaults)
+        self.inbox = Inbox(self)
 
     def device_secret(self) -> bytes:
         return bytes.fromhex(

@@ -569,6 +569,7 @@ EXPORT_SCOPE = {
     "included": [
         "邮箱、注册时间、同意的隐私说明版本与同意时间",
         "生辰档案、画像及其修改记录（含当时的原话依据）",
+        "账号收到的有效站内通知与已读时间",
         "全部解读：问题、正文、牌面、计算结果、信号、跨体系合并表、专家报告、审校意见与历次追问",
     ],
     "excluded": [
@@ -1294,6 +1295,9 @@ def create_web_app(
                 "服务出现意外错误，请稍后重试；若反复出现，请附上错误编号反馈。",
                 request_id=request.state.request_id,
             )
+        # Background inbox checks must neither renew a login nor pin a model runtime.
+        if request.url.path.startswith("/api/inbox"):
+            return response
         session = sessions.get(key)
         account_access = getattr(request.state, "account_access", False)
         if session is not None:
@@ -1375,6 +1379,7 @@ def create_web_app(
                 "quota_request_changed",
                 "quota_offer_paused",
                 "quota_github_claimed",
+                "audience_changed",
             )
             else 422
         )
@@ -1849,6 +1854,7 @@ def create_web_app(
             }
             if owner.account
             else None,
+            "inbox_key": token_digest("inbox:" + owner.user_id) if owner.account else None,
             "session_epoch": session.runtime.session.id,
             "session_revision": session.session_revision,
             "birth_version": (session.owner or session).birth_version,
@@ -2581,6 +2587,7 @@ def create_web_app(
             "scope": EXPORT_SCOPE,
             "account": {k: v for k, v in account.items() if k != "user_id"} if account else None,
             "quota_request": quota_requests().get(owner.user_id) if account else None,
+            "notifications": accounts().inbox.export(owner.user_id) if account else [],
             **exported,
         }
         day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -3358,6 +3365,38 @@ def create_web_app(
             return None
         request.state.account_access = True
         return SimpleNamespace(user_id=user_id, account=account)
+
+    def inbox_owner(request: Request):
+        current = current_account(request)
+        if not current:
+            raise HTTPException(403, "请先登录账号查看站内通知。")
+        if request.headers.get("x-zhiming-inbox") != token_digest("inbox:" + current.user_id):
+            raise HTTPException(409, "账号已切换，请刷新后重试。")
+        return current.user_id
+
+    @app.get("/api/inbox/unread")
+    async def unread_notices(request: Request):
+        return {"unread": accounts().inbox.unread(inbox_owner(request))}
+
+    @app.get("/api/inbox")
+    async def inbox_page(
+        request: Request,
+        before: int = Query(2**63 - 1, ge=1, le=2**63 - 1),
+        viewing: int = Query(0, ge=0, le=2**63 - 1),
+    ):
+        return accounts().inbox.page(inbox_owner(request), before, viewing)
+
+    @app.post("/api/inbox/read-all")
+    async def mark_inbox_read(request: Request, through: int = Query(..., ge=1, le=2**63 - 1)):
+        return accounts().inbox.read_all(inbox_owner(request), through)
+
+    @app.post("/api/inbox/{notice_id}/read")
+    async def read_notice(notice_id: int, request: Request):
+        user = inbox_owner(request)
+        item = accounts().inbox.open(user, notice_id) if 0 < notice_id < 2**63 else None
+        if not item:
+            raise HTTPException(404, "这条通知不存在或已撤回。")
+        return item
 
     def session_stats():
         pools = {}

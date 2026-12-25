@@ -36,6 +36,8 @@ const ACTIONS = {
   grant_tokens: "调整账号额度",
   approve_quota_request: "发放免费体验额度",
   review_quota_request: "处理免费额度申请",
+  send_notification: "发送站内通知",
+  withdraw_notification: "撤回站内通知",
   quota_requests_setting: "调整免费额度活动",
   set_unlimited_quota: "设置账号不限额",
   registration_allowance: "修改新账号默认额度",
@@ -126,7 +128,11 @@ async function call(path, options = {}) {
   if (response.status === 404 && path.startsWith("/api/admin/overview")) {
     location.href = "/login?next=/admin";
   }
-  if (!response.ok) throw new Error(body.detail?.message || `请求失败（${response.status}）`);
+  if (!response.ok) {
+    const error = new Error(body.detail?.message || `请求失败（${response.status}）`);
+    error.code = body.detail?.code;
+    throw error;
+  }
   return body;
 }
 
@@ -993,6 +999,7 @@ async function load(force = false) {
   $("#meta").textContent = `已登录管理员 ${data.admin} · 更新于 ${when(data.site.generated_at)}`;
   renderTiles();
   renderPools();
+  notices.refresh(data.system.accounts);
   renderChecks();
   renderUsage();
   renderControls(force);
@@ -1357,6 +1364,8 @@ $("#quota-request-toggle").addEventListener("click", async (event) => {
     toggle.disabled = false;
   }
 });
+
+const notices = initAdminNotices();
 
 function schedule() {
   clearInterval(timer);
