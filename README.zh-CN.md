@@ -9,6 +9,7 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/stanGSA/ZhiMing)](https://github.com/stanGSA/ZhiMing/releases)
 [![MCP Server](https://img.shields.io/badge/MCP-10_Deterministic_Tools-0f766e)](#mcp-server确定性插件)
+[![知命 MCP 服务的 Glama 评分](https://glama.ai/mcp/servers/stanGSA/ZhiMing/badges/score.svg)](https://glama.ai/mcp/servers/stanGSA/ZhiMing)
 [![在线体验](https://img.shields.io/badge/在线体验-zhiming.mom-c9a66b)](https://zhiming.mom)
 [![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-0088CC?logo=discourse&logoColor=white)](https://linux.do/)
 [![爱发电](https://img.shields.io/badge/爱发电-支持知命-946ce6)](https://afdian.com/a/zhiming_ai)
